@@ -23,9 +23,11 @@ type Config struct {
 }
 
 var (
-	allocConsole = kernel32.NewProc("AllocConsole")
-	freeConsole  = kernel32.NewProc("FreeConsole")
+	allocConsole     = kernel32.NewProc("AllocConsole")
+	freeConsole      = kernel32.NewProc("FreeConsole")
 	setConsoleTitleW = kernel32.NewProc("SetConsoleTitleW")
+	setConsoleOutputCP = kernel32.NewProc("SetConsoleOutputCP")
+	setConsoleCP       = kernel32.NewProc("SetConsoleCP")
 )
 
 func main() {
@@ -56,6 +58,8 @@ func main() {
 	if needsSetup {
 		// Allocate a console window for interactive setup (since we build with -H windowsgui)
 		allocConsole.Call()
+		setConsoleOutputCP.Call(65001) // UTF-8
+		setConsoleCP.Call(65001)
 		// Reopen stdin/stdout/stderr to the new console
 		reopenConsoleIO()
 		title, _ := syscall.UTF16PtrFromString(AppName + " — Setup")
@@ -173,11 +177,11 @@ func waitForEnter() {
 
 func promptPrinterSelection(printers []string) string {
 	fmt.Println()
-	fmt.Println("╔═══════════════════════════════════════╗")
-	fmt.Println("║        Print Agent Setup               ║")
-	fmt.Println("╠═══════════════════════════════════════╣")
-	fmt.Println("║  Select your printer:                  ║")
-	fmt.Println("╚═══════════════════════════════════════╝")
+	fmt.Println("+---------------------------------------+")
+	fmt.Println("|        Print Agent Setup               |")
+	fmt.Println("+---------------------------------------+")
+	fmt.Println("|  Select your printer:                  |")
+	fmt.Println("+---------------------------------------+")
 	for i, p := range printers {
 		fmt.Printf("  [%d] %s\n", i+1, p)
 	}
