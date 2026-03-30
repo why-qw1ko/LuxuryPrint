@@ -128,23 +128,11 @@ Bun.serve({
 
   websocket: {
     open(ws) {
-      log("INFO", "Agent connected");
-      agentWs = ws;
-      agent = {
-        connected: true,
-        printer: "",
-        version: "",
-        connectedAt: Date.now(),
-        lastSeen: Date.now(),
-        ws,
-      };
-      // Flush any queued jobs
-      trySendNextJob();
+      log("INFO", "Agent WebSocket opened, waiting for hello...");
+      // Don't accept as agent yet — wait for hello with valid secret
     },
 
     message(ws, message) {
-      if (agent) agent.lastSeen = Date.now();
-
       let msg: any;
       try {
         msg = JSON.parse(String(message));
@@ -153,14 +141,41 @@ Bun.serve({
         return;
       }
 
+      // ── Authentication: hello must be the first message with valid secret ──
+      if (msg.type === "hello") {
+        if (msg.secret !== API_SECRET) {
+          log("ERROR", `Agent rejected: invalid secret`);
+          ws.send(JSON.stringify({ type: "error", message: "invalid secret" }));
+          ws.close(4001, "invalid secret");
+          return;
+        }
+
+        log("INFO", `Agent authenticated: printer=${msg.printer} version=${msg.version}`);
+        agentWs = ws;
+        agent = {
+          connected: true,
+          printer: msg.printer || "",
+          version: msg.version || "",
+          connectedAt: Date.now(),
+          lastSeen: Date.now(),
+          ws,
+        };
+        ws.send(JSON.stringify({ type: "welcome" }));
+        // Flush any queued jobs
+        trySendNextJob();
+        return;
+      }
+
+      // Reject any message from unauthenticated connections
+      if (ws !== agentWs) {
+        log("WARN", "Message from unauthenticated connection, closing");
+        ws.close(4001, "not authenticated");
+        return;
+      }
+
+      if (agent) agent.lastSeen = Date.now();
+
       switch (msg.type) {
-        case "hello":
-          if (agent) {
-            agent.printer = msg.printer || "";
-            agent.version = msg.version || "";
-          }
-          log("INFO", `Agent hello: printer=${msg.printer} version=${msg.version}`);
-          break;
 
         case "ack": {
           const job = jobs.get(msg.id);

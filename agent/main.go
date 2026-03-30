@@ -20,6 +20,7 @@ const (
 type Config struct {
 	ServerURL   string `json:"server_url"`
 	PrinterName string `json:"printer_name"`
+	Secret      string `json:"secret"`
 }
 
 var (
@@ -54,7 +55,7 @@ func main() {
 	}
 
 	// ── First-run setup (needs console for user input) ──
-	needsSetup := cfg.ServerURL == "" || cfg.PrinterName == "" || !printerExists(cfg.PrinterName)
+	needsSetup := cfg.ServerURL == "" || cfg.PrinterName == "" || cfg.Secret == "" || !printerExists(cfg.PrinterName)
 	if needsSetup {
 		// Allocate a console window for interactive setup (since we build with -H windowsgui)
 		allocConsole.Call()
@@ -94,6 +95,11 @@ func main() {
 		if cfg.ServerURL == "" {
 			cfg.ServerURL = promptServerURL()
 			logger.Info("Server URL: %s", cfg.ServerURL)
+		}
+
+		if cfg.Secret == "" {
+			cfg.Secret = promptSecret()
+			logger.Info("Secret configured")
 		}
 
 		// Save and close console
@@ -209,4 +215,15 @@ func promptServerURL() string {
 		fmt.Printf("Using default: %s\n", url)
 	}
 	return url
+}
+
+func promptSecret() string {
+	fmt.Println("\nEnter the connection secret (provided by the server admin):")
+	fmt.Print("> ")
+	var secret string
+	fmt.Scanln(&secret)
+	if secret == "" {
+		fmt.Println("WARNING: No secret entered. The server will reject this connection.")
+	}
+	return secret
 }

@@ -20,9 +20,10 @@ const (
 // ── Messages ──
 
 type ServerMessage struct {
-	Type string          `json:"type"`
-	ID   string          `json:"id,omitempty"`   // job ID for ack
-	Data json.RawMessage `json:"data,omitempty"` // job payload
+	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
+	Message string          `json:"message,omitempty"` // error messages
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type PrintJob struct {
@@ -38,6 +39,7 @@ type AgentMessage struct {
 	Error   string `json:"error,omitempty"`
 	Printer string `json:"printer,omitempty"`
 	Version string `json:"version,omitempty"`
+	Secret  string `json:"secret,omitempty"`
 }
 
 // ── WebSocket Client ──
@@ -97,11 +99,12 @@ func (ws *WSClient) Connect() {
 		ws.logger.Info("Connected to server")
 		ws.gui.SetStatus(StatusConnected)
 
-		// Send hello
+		// Send hello with auth
 		ws.send(AgentMessage{
 			Type:    "hello",
 			Printer: ws.cfg.PrinterName,
 			Version: AppVersion,
+			Secret:  ws.cfg.Secret,
 		})
 
 		// Read loop (blocks until disconnect)
@@ -178,6 +181,15 @@ func (ws *WSClient) readLoop(conn *websocket.Conn) {
 
 func (ws *WSClient) handleMessage(msg ServerMessage) {
 	switch msg.Type {
+	case "welcome":
+		ws.logger.Info("Server accepted connection")
+
+	case "error":
+		ws.logger.Error("Server error: %s", msg.Message)
+		if msg.Message == "invalid secret" {
+			ws.logger.Error("The connection secret is wrong. Delete config.json and restart to reconfigure.")
+		}
+
 	case "print":
 		var job PrintJob
 		if err := json.Unmarshal(msg.Data, &job); err != nil {
