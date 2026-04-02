@@ -23,17 +23,32 @@ type Config struct {
 	Secret      string `json:"secret"`
 }
 
+const ERROR_ALREADY_EXISTS syscall.Errno = 183
+
 var (
-	allocConsole     = kernel32.NewProc("AllocConsole")
-	freeConsole      = kernel32.NewProc("FreeConsole")
-	setConsoleTitleW = kernel32.NewProc("SetConsoleTitleW")
+	procCreateMutexW   = kernel32.NewProc("CreateMutexW")
+	allocConsole       = kernel32.NewProc("AllocConsole")
+	freeConsole        = kernel32.NewProc("FreeConsole")
+	setConsoleTitleW   = kernel32.NewProc("SetConsoleTitleW")
 	setConsoleOutputCP = kernel32.NewProc("SetConsoleOutputCP")
 	setConsoleCP       = kernel32.NewProc("SetConsoleCP")
 )
 
 func main() {
-	exePath, err := os.Executable()
-	if err != nil {
+	// ── Singleton check — only one instance allowed ──
+	mutexName, _ := syscall.UTF16PtrFromString("Global\\PrintAgent_100glasses")
+	handle, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
+	if handle == 0 {
+		os.Exit(1)
+	}
+	defer syscall.CloseHandle(syscall.Handle(handle))
+	if err.(syscall.Errno) == ERROR_ALREADY_EXISTS {
+		// Another instance is running — exit silently
+		os.Exit(0)
+	}
+
+	exePath, err2 := os.Executable()
+	if err2 != nil {
 		os.Exit(1)
 	}
 	appDir := filepath.Dir(exePath)

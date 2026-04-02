@@ -48,6 +48,7 @@ function trySendNextJob() {
   if (!agentWs || pendingJobs.length === 0) return;
 
   const job = pendingJobs[0];
+  if (job.status === "sent") return; // already in-flight, wait for ack
   job.status = "sent";
 
   const msg = JSON.stringify({
@@ -150,6 +151,15 @@ Bun.serve({
           return;
         }
 
+        // Close previous agent connection if still open
+        if (agentWs && agentWs !== ws) {
+          log("INFO", "Closing previous agent connection");
+          const old = agentWs;
+          agentWs = null;
+          agent = null;
+          old.close(4000, "replaced by new agent");
+        }
+
         log("INFO", `Agent authenticated: printer=${msg.printer} version=${msg.version}`);
         agentWs = ws;
         agent = {
@@ -161,6 +171,10 @@ Bun.serve({
           ws,
         };
         ws.send(JSON.stringify({ type: "welcome" }));
+        // Reset in-flight jobs back to queued so they can be re-sent
+        for (const job of pendingJobs) {
+          if (job.status === "sent") job.status = "queued";
+        }
         // Flush any queued jobs
         trySendNextJob();
         return;
@@ -213,9 +227,15 @@ Bun.serve({
     },
 
     close(ws, code, reason) {
-      log("WARN", `Agent disconnected (code=${code} reason=${reason || "none"})`);
-      agent = null;
-      agentWs = null;
+      if (ws === agentWs) {
+        log("WARN", `Agent disconnected (code=${code} reason=${reason || "none"})`);
+        agent = null;
+        agentWs = null;
+        // Mark in-flight jobs back to queued for next connection
+        for (const job of pendingJobs) {
+          if (job.status === "sent") job.status = "queued";
+        }
+      }
     },
   },
 });
