@@ -42,9 +42,34 @@ function log(level: string, msg: string) {
   console.log(`[${ts}] ${level.padEnd(5)} ${msg}`);
 }
 
+const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+
+function removePendingJob(id: string): boolean {
+  const idx = pendingJobs.findIndex((j) => j.id === id);
+  if (idx === -1) return false;
+  pendingJobs.splice(idx, 1);
+  return true;
+}
+
+function prunePendingJobs() {
+  const cutoff = Date.now() - JOB_TTL_MS;
+  let pruned = 0;
+
+  for (let i = pendingJobs.length - 1; i >= 0; i--) {
+    const job = pendingJobs[i];
+    if (!jobs.has(job.id) || job.created_at < cutoff) {
+      pendingJobs.splice(i, 1);
+      pruned++;
+    }
+  }
+
+  if (pruned > 0) log("WARN", `Pruned ${pruned} expired pending job${pruned === 1 ? "" : "s"}`);
+}
+
 // ── Send job to agent ──
 
 function trySendNextJob() {
+  prunePendingJobs();
   if (!agentWs || pendingJobs.length === 0) return;
 
   const job = pendingJobs[0];
@@ -192,6 +217,7 @@ Bun.serve({
       switch (msg.type) {
 
         case "ack": {
+          const removedFromPending = removePendingJob(msg.id);
           const job = jobs.get(msg.id);
           if (job) {
             if (msg.status === "ok") {
@@ -202,9 +228,10 @@ Bun.serve({
               job.error = msg.error;
               log("ERROR", `Job ${msg.id} failed: ${msg.error}`);
             }
-            // Remove from pending queue
-            const idx = pendingJobs.findIndex((j) => j.id === msg.id);
-            if (idx !== -1) pendingJobs.splice(idx, 1);
+          } else if (removedFromPending) {
+            log("WARN", `Ack received for expired job ${msg.id}; removed from pending queue`);
+          } else {
+            log("WARN", `Ack received for unknown job ${msg.id}`);
           }
           // Send next job
           trySendNextJob();
@@ -281,7 +308,7 @@ async function handlePrintRequest(req: Request): Promise<Response> {
 // ── Periodic cleanup: remove jobs older than 24h ──
 
 setInterval(() => {
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - JOB_TTL_MS;
   let cleaned = 0;
   for (const [id, job] of jobs) {
     if (job.created_at < cutoff) {
@@ -289,6 +316,7 @@ setInterval(() => {
       cleaned++;
     }
   }
+  prunePendingJobs();
   if (cleaned > 0) log("INFO", `Cleaned ${cleaned} old jobs`);
 }, 60 * 60 * 1000); // every hour
 
