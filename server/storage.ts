@@ -1,7 +1,14 @@
 import { Database } from "bun:sqlite";
+import { ADMIN_OWNER, openWorkspaceStorage } from "./workspace-storage";
 
-export type JobStatus = "queued" | "sent" | "acked" | "error" | "uncertain" | "cancelled";
+export type JobStatus = "queued" | "sent" | "acked" | "error" | "uncertain" | "timed_out" | "cancelled";
+type FinishedStatus = Exclude<JobStatus, "queued" | "sent" | "cancelled">;
+export type JobPriority = "normal" | "urgent";
 export type JobKind = "text" | "bitmap" | "raw";
+export type JobScope =
+  | { role: "admin" }
+  | { role: "operator"; device_id: string }
+  | { role: "user"; user_id: string };
 
 export interface Device {
   id: string;
@@ -21,11 +28,13 @@ export interface JobInput {
 
 interface QueuedJob extends JobInput {
   id: string;
+  attempts: number;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const QUEUE_TTL_MS = DAY_MS;
 const HISTORY_TTL_MS = 7 * DAY_MS;
+const MAX_QUEUE = 100;
 const UNCERTAIN_MESSAGE = "连接在确认前中断，打印结果未知";
 
 export function openStorage(path: string) {
@@ -57,12 +66,29 @@ export function openStorage(path: string) {
       raw_data TEXT,
       created_at INTEGER NOT NULL,
       status TEXT NOT NULL,
-      error TEXT
+      error TEXT,
+      owner_id TEXT
     );
 
     CREATE INDEX IF NOT EXISTS jobs_device_queue ON jobs (device_id, status, created_at);
     CREATE INDEX IF NOT EXISTS jobs_history ON jobs (created_at);
   `);
+  db.transaction(() => {
+    const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(jobs)").all().map(({ name }) => name));
+    const additions = {
+      priority: "TEXT NOT NULL DEFAULT 'normal'",
+      attempts: "INTEGER NOT NULL DEFAULT 0",
+      available_at: "INTEGER NOT NULL DEFAULT 0",
+      updated_at: "INTEGER",
+      request_key: "TEXT",
+      request_hash: "TEXT",
+    };
+    for (const [name, type] of Object.entries(additions)) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
+    }
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS jobs_request_key ON jobs (request_key) WHERE request_key IS NOT NULL");
+  }).immediate();
+  const workspace = openWorkspaceStorage(db);
 
   const findDevice = db.query<Device, [string]>(`
     SELECT id, name, printer, version, created_at, last_seen, device_hash
@@ -84,6 +110,7 @@ export function openStorage(path: string) {
       printer = '', version = '', last_seen = NULL
     WHERE id = ? AND revoked_at IS NULL
   `);
+  const updateOperatorKey = db.query("UPDATE devices SET operator_hash = ? WHERE id = ? AND revoked_at IS NULL");
   const pairDevice = db.query<{ id: string }, [string, string, number]>(`
     UPDATE devices SET device_hash = ?, pairing_hash = NULL, pairing_expires = NULL
     WHERE pairing_hash = ? AND pairing_expires > ? AND revoked_at IS NULL RETURNING id
@@ -97,11 +124,11 @@ export function openStorage(path: string) {
     WHERE id = ? AND revoked_at IS NULL
   `);
   const cancelDeviceQueue = db.query(`
-    UPDATE jobs SET status = 'cancelled', error = '设备已撤销', content = NULL, raw_data = NULL
+    UPDATE jobs SET status = 'cancelled', error = '设备已撤销', content = NULL, raw_data = NULL, updated_at = ?
     WHERE device_id = ? AND status = 'queued'
   `);
   const expireQueue = db.query(`
-    UPDATE jobs SET status = 'cancelled', error = '排队超过 24 小时', content = NULL, raw_data = NULL
+    UPDATE jobs SET status = 'cancelled', error = '排队超过 24 小时', content = NULL, raw_data = NULL, updated_at = ?
     WHERE status = 'queued' AND created_at <= ?
   `);
   const deleteHistory = db.query("DELETE FROM jobs WHERE created_at <= ? AND status <> 'sent'");
@@ -112,45 +139,78 @@ export function openStorage(path: string) {
     SELECT count(*) AS total FROM jobs WHERE device_id = ? AND status IN ('queued', 'sent')
   `);
   const insertJob = db.query(`
-    INSERT INTO jobs (id, device_id, kind, content, raw_data, created_at, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'queued')
+    INSERT INTO jobs (id, device_id, kind, content, raw_data, created_at, status, owner_id, priority, request_key, request_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
   `);
-  const nextJob = db.query<QueuedJob, [string]>(`
-    SELECT id, kind, content, raw_data FROM jobs WHERE device_id = ? AND status = 'queued'
-    ORDER BY created_at, rowid LIMIT 1
+  const findRequest = db.query<{ id: string; request_hash: string }, [string]>(
+    "SELECT id, request_hash FROM jobs WHERE request_key = ?",
+  );
+  const nextJob = db.query<QueuedJob, [string, number]>(`
+    SELECT id, kind, content, raw_data, attempts FROM jobs
+    WHERE device_id = ? AND status = 'queued' AND available_at <= ?
+    ORDER BY priority DESC, created_at, rowid LIMIT 1
   `);
-  const setSent = db.query("UPDATE jobs SET status = 'sent' WHERE id = ? AND status = 'queued'");
-  const requeue = db.query("UPDATE jobs SET status = 'queued' WHERE id = ? AND status = 'sent'");
-  const finishJob = db.query(`
-    UPDATE jobs SET status = ?, error = ?, content = NULL, raw_data = NULL
+  const nextDispatchAt = db.query<{ ready_at: number | null }, [string]>(`
+    SELECT min(available_at) AS ready_at FROM jobs WHERE device_id = ? AND status = 'queued'
+  `);
+  const setSent = db.query(`
+    UPDATE jobs SET status = 'sent', error = NULL, attempts = attempts + 1, updated_at = ?
+    WHERE id = ? AND status = 'queued'
+  `);
+  const requeue = db.query(`
+    UPDATE jobs SET status = 'queued', error = ?, available_at = ?, updated_at = ?
     WHERE id = ? AND device_id = ? AND status = 'sent'
   `);
-  const cancelJob = db.query(`
-    UPDATE jobs SET status = 'cancelled', content = NULL, raw_data = NULL WHERE id = ? AND status = 'queued'
+  const finishJob = db.query(`
+    UPDATE jobs SET status = ?, error = ?, content = NULL, raw_data = NULL, updated_at = ?
+    WHERE id = ? AND device_id = ? AND status = 'sent'
   `);
-  const findJob = db.query<{ status: JobStatus; device_id: string }, [string]>(
-    "SELECT status, device_id FROM jobs WHERE id = ?",
+  const reconcileJob = db.query(`
+    UPDATE jobs SET status = ?, error = ?, updated_at = ?
+    WHERE id = ? AND device_id = ? AND status IN ('uncertain', 'timed_out')
+  `);
+  const cancelJob = db.query(`
+    UPDATE jobs SET status = 'cancelled', content = NULL, raw_data = NULL, updated_at = ?
+    WHERE id = ? AND status = 'queued'
+  `);
+  const findJob = db.query<{ status: JobStatus; device_id: string; owner_id: string | null }, [string]>(
+    "SELECT status, device_id, owner_id FROM jobs WHERE id = ?",
   );
   const jobHistory = `
-    SELECT jobs.id, device_id, devices.name AS device_name, kind, jobs.created_at, status, jobs.error
+    SELECT jobs.id, device_id, devices.name AS device_name, kind, jobs.created_at, status, jobs.error,
+      jobs.attempts, jobs.priority, coalesce(jobs.updated_at, jobs.created_at) AS updated_at
     FROM jobs JOIN devices ON devices.id = jobs.device_id
   `;
-  const listAll = db.query(`${jobHistory} ORDER BY jobs.created_at DESC, jobs.rowid DESC LIMIT 100`);
-  const listByDevice = db.query(`${jobHistory} WHERE device_id = ? ORDER BY jobs.created_at DESC, jobs.rowid DESC LIMIT 100`);
+  const newest = "ORDER BY jobs.created_at DESC, jobs.rowid DESC LIMIT 100";
+  const listAll = db.query(`
+    SELECT jobs.id, device_id, devices.name AS device_name, kind, jobs.created_at, status, jobs.error,
+      jobs.attempts, jobs.priority, coalesce(jobs.updated_at, jobs.created_at) AS updated_at,
+      jobs.owner_id, CASE WHEN jobs.owner_id = ? THEN '管理员' ELSE users.username END AS owner_username
+    FROM jobs JOIN devices ON devices.id = jobs.device_id LEFT JOIN users ON users.id = jobs.owner_id
+    ${newest}
+  `);
+  const listByDevice = db.query(`${jobHistory} WHERE device_id = ? AND owner_id IS NULL ${newest}`);
+  const listByUser = db.query(`${jobHistory} WHERE owner_id = ? ${newest}`);
   const jobCounts = db.query<{ total: number; pending: number }, []>(`
     SELECT count(*) AS total, count(CASE WHEN status IN ('queued', 'sent') THEN 1 END) AS pending FROM jobs
   `);
   const deviceJobCounts = db.query<{ total: number; pending: number }, [string]>(`
     SELECT count(*) AS total, count(CASE WHEN status IN ('queued', 'sent') THEN 1 END) AS pending
-    FROM jobs WHERE device_id = ?
+    FROM jobs WHERE device_id = ? AND owner_id IS NULL
+  `);
+  const userJobCounts = db.query<{ total: number; pending: number }, [string]>(`
+    SELECT count(*) AS total, count(CASE WHEN status IN ('queued', 'sent') THEN 1 END) AS pending
+    FROM jobs WHERE owner_id = ?
   `);
 
   db.query(`
-    UPDATE jobs SET status = 'uncertain', error = ?, content = NULL, raw_data = NULL WHERE status = 'sent'
-  `).run(UNCERTAIN_MESSAGE);
+    UPDATE jobs SET status = 'uncertain', error = ?, content = NULL, raw_data = NULL, updated_at = ? WHERE status = 'sent'
+  `).run(UNCERTAIN_MESSAGE, Date.now());
+
+  const check = db.query("SELECT count(*) FROM (SELECT id FROM devices LIMIT 1)");
 
   function prune(now = Date.now()) {
-    expireQueue.run(now - QUEUE_TTL_MS);
+    expireQueue.run(now, now - QUEUE_TTL_MS);
     deleteHistory.run(now - HISTORY_TTL_MS);
     deleteRevokedDevices.run(now - HISTORY_TTL_MS);
   }
@@ -158,12 +218,28 @@ export function openStorage(path: string) {
   prune();
   const revoke = db.transaction((id: string, now: number) => {
     if (!revokeDevice.run(now, id).changes) return false;
-    cancelDeviceQueue.run(id);
+    workspace.clearDeviceGrants(id);
+    cancelDeviceQueue.run(now, id);
     return true;
+  });
+  const enqueue = db.transaction((deviceId: string, job: JobInput, scope: JobScope, priority: JobPriority,
+    request?: { key: string; hash: string }) => {
+    if (request) {
+      const existing = findRequest.get(request.key);
+      if (existing) return existing.request_hash === request.hash
+        ? { id: existing.id, replayed: true } as const : { error: "idempotency_conflict" } as const;
+    }
+    if (countQueue.get(deviceId)!.total >= MAX_QUEUE) return { error: "queue_full" } as const;
+    const id = crypto.randomUUID();
+    const owner = scope.role === "user" ? scope.user_id : scope.role === "admin" ? ADMIN_OWNER : null;
+    insertJob.run(id, deviceId, job.kind, job.content, job.raw_data, Date.now(), owner, priority, request?.key ?? null, request?.hash ?? null);
+    return { id, replayed: false } as const;
   });
 
   return {
+    ...workspace,
     close: () => db.close(),
+    check: () => check.get() !== null,
     prune,
     getDevice: (id: string) => findDevice.get(id),
     getDevices: () => findDevices.all(),
@@ -173,21 +249,28 @@ export function openStorage(path: string) {
       return findDevice.get(id)!;
     },
     renewPairing: (id: string, codeHash: string, expiresAt: number) => updatePairing.run(codeHash, expiresAt, id).changes > 0,
+    rotateOperatorKey: (id: string, keyHash: string) => updateOperatorKey.run(keyHash, id).changes > 0,
     pair: (codeHash: string, deviceHash: string, now: number) => pairDevice.get(deviceHash, codeHash, now)?.id,
     seen: (id: string, printer: string, version: string, lastSeen: number) => updateSeen.run(printer, version, lastSeen, id),
     revoke,
-    queueSize: (id: string) => countQueue.get(id)!.total,
-    enqueue(id: string, deviceId: string, job: JobInput, createdAt: number) {
-      insertJob.run(id, deviceId, job.kind, job.content, job.raw_data, createdAt);
-    },
-    nextJob: (id: string) => nextJob.get(id),
-    markSent: (id: string) => setSent.run(id),
-    requeue: (id: string) => requeue.run(id),
-    finish: (deviceId: string, id: string, status: JobStatus, error: string | null) => finishJob.run(status, error, id, deviceId),
-    uncertain: (deviceId: string, id: string) => finishJob.run("uncertain", UNCERTAIN_MESSAGE, id, deviceId),
+    enqueue: enqueue.immediate,
+    nextJob: (id: string, now: number) => nextJob.get(id, now),
+    nextDispatchAt: (id: string) => nextDispatchAt.get(id)?.ready_at,
+    markSent: (id: string, now: number) => setSent.run(now, id).changes > 0,
+    requeue: (deviceId: string, id: string, error: string, availableAt: number) => requeue.run(error, availableAt, Date.now(), id, deviceId).changes > 0,
+    finish: (deviceId: string, id: string, status: FinishedStatus, error: string | null) => finishJob.run(status, error, Date.now(), id, deviceId).changes > 0,
+    reconcile: (deviceId: string, id: string, status: "acked" | "error", error: string | null) => reconcileJob.run(status, error, Date.now(), id, deviceId).changes > 0,
     getJob: (id: string) => findJob.get(id),
-    cancel: (id: string) => cancelJob.run(id).changes > 0,
-    getHistory: (id?: string) => id ? listByDevice.all(id) : listAll.all(),
-    getCounts: (id?: string) => id ? deviceJobCounts.get(id) : jobCounts.get(),
+    cancel: (id: string) => cancelJob.run(Date.now(), id).changes > 0,
+    getHistory(scope: JobScope) {
+      if (scope.role === "user") return listByUser.all(scope.user_id);
+      if (scope.role === "operator") return listByDevice.all(scope.device_id);
+      return listAll.all(ADMIN_OWNER);
+    },
+    getCounts(scope: JobScope) {
+      if (scope.role === "user") return userJobCounts.get(scope.user_id);
+      if (scope.role === "operator") return deviceJobCounts.get(scope.device_id);
+      return jobCounts.get();
+    },
   };
 }

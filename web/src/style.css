@@ -1,0 +1,116 @@
+:root {
+  color-scheme: light;
+  font-family: Geist, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  color: #1d2533;
+  --page: #f4f6fa;
+  --panel: #fff;
+  --soft-panel: #f7f8fb;
+  --sheet-stage: #edf1f7;
+  --line: #e0e5ee;
+  --muted: #526078;
+  --app-accent: #165dff;
+  --app-link: #165dff;
+  --active: color-mix(in srgb, var(--app-accent) 10%, var(--panel));
+  --card-shadow: 0 8px 24px #172a4b0c;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  color: #efeff3;
+  --page: #181818;
+  --panel: #1f1f1f;
+  --soft-panel: #272727;
+  --sheet-stage: #181818;
+  --line: #37373e;
+  --muted: #adadb7;
+  --card-shadow: 0 8px 24px #0002;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: inherit; font: inherit; font-size: 14px; line-height: 20px; }
+button, input, select, textarea { font: inherit; }
+h1, h2, p { margin: 0; }
+h1, h2 { text-wrap: balance; }
+p { text-wrap: pretty; }
+a { color: var(--app-link); }
+code { font-family: ui-monospace, 'Cascadia Code', monospace; }
+:focus-visible { outline: 2px solid var(--app-link); outline-offset: 3px; }
+main:focus { outline: none; }
+.muted { color: var(--muted); }
+.skip-link { position: fixed; top: 12px; left: 12px; z-index: 20; padding: 8px 12px; border-radius: 6px; background: var(--panel); transform: translateY(-200%); }
+.skip-link:focus { transform: none; }
+
+.app-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 32px; min-height: 64px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.app-brand, .header-actions { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.app-brand { white-space: nowrap; color: inherit; text-decoration: none; font-size: 16px; line-height: 24px; font-weight: 600; }
+.brand-icon, .identity-icon, .login-icon { display: grid; place-items: center; flex: 0 0 auto; }
+.brand-icon { width: 36px; height: 36px; border-radius: 8px; background: rgb(var(--primary-6, 22, 93, 255)); color: #fff; font-size: 22px; }
+.header-actions .arco-btn-text { color: var(--muted); }
+.appearance-panel { width: min(216px, calc(100vw - 64px)); display: grid; gap: 12px; }
+.field-stack { min-width: 0; display: grid; gap: 8px; }
+.accent-picker, .accent-picker > span:last-child { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.accent-picker input { width: 32px; height: 28px; padding: 2px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.accent-picker code { font-size: 12px; line-height: 16px; }
+
+.workspace-layout { display: grid; grid-template-columns: 208px minmax(0, 1fr); min-height: calc(100vh - 64px); }
+.app-sidebar { display: flex; flex-direction: column; justify-content: space-between; gap: 24px; padding: 24px 12px; border-right: 1px solid var(--line); background: var(--panel); }
+.workspace-nav { display: grid; gap: 4px; }
+.workspace-link { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 12px; border-radius: 6px; color: var(--muted); font-weight: 500; text-decoration: none; white-space: nowrap; }
+.workspace-link:hover { background: var(--soft-panel); }
+.workspace-link.active { background: var(--active); color: var(--app-link); font-weight: 600; }
+.workspace-link svg { flex: 0 0 auto; font-size: 18px; }
+.sidebar-identity { display: flex; align-items: center; gap: 8px; padding: 8px; font-weight: 500; overflow-wrap: anywhere; }
+.identity-icon { width: 32px; height: 32px; border-radius: 50%; background: var(--active); color: var(--app-link); font-size: 16px; }
+
+.page-content { width: 100%; max-width: 1392px; min-width: 0; margin: 0 auto; padding: 32px; }
+.page-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+.page-heading h1 { font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -.02em; }
+.page-heading p { margin-top: 4px; color: var(--muted); }
+.page-alert { margin-bottom: 16px; }
+.view-card { min-width: 0; min-inline-size: 0; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); box-shadow: var(--card-shadow); }
+.view-card.arco-card { background: var(--panel); }
+.view-card .arco-card-header { border-color: var(--line); }
+.page-content :is(.arco-btn-text, .arco-btn-outline).arco-btn-status-normal:not(.arco-btn-disabled) { color: var(--app-link); }
+.content-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; gap: 24px; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.responsive-table { min-width: 0; overflow-x: auto; }
+
+.public-content { display: grid; justify-items: center; padding: 64px 16px; }
+.login-card { width: min(100%, 440px); padding: 32px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--card-shadow); }
+.login-icon { width: 48px; height: 48px; border-radius: 8px; color: var(--app-link); background: var(--active); font-size: 24px; margin-bottom: 16px; }
+.login-card h1 { font-size: 24px; line-height: 32px; font-weight: 600; }
+.login-card p { margin-top: 4px; }
+.login-method { margin-top: 24px; }
+.login-form { display: grid; gap: 16px; margin-top: 16px; }
+.login-form .arco-btn > svg { margin-inline-start: 8px; }
+.not-found { padding: 24px; }
+
+@media (max-width: 1050px) {
+  .workspace-layout { grid-template-columns: 172px minmax(0, 1fr); }
+  .page-content { padding: 24px; }
+  .content-grid { gap: 16px; }
+}
+
+@media (max-width: 820px) {
+  .app-header { padding: 0 16px; }
+  .workspace-layout { display: block; }
+  .app-sidebar { padding: 8px 16px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .workspace-nav { display: flex; overflow-x: auto; padding: 4px; margin-inline: -4px; }
+  .workspace-link { padding: 8px; gap: 8px; }
+  .sidebar-identity { display: none; }
+  .header-actions { gap: 4px; }
+}
+
+@media (max-width: 610px) {
+  .content-grid, .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .page-content { padding: 16px; }
+  .page-heading { flex-wrap: wrap; margin-bottom: 16px; }
+  .page-heading h1 { font-size: 24px; line-height: 32px; }
+  .public-content { padding-top: 32px; }
+  .login-card { padding: 24px; }
+}
+
+@media (max-width: 420px) {
+  .header-actions .compact-label { display: none; }
+  .header-actions .arco-btn-icon { margin-right: 0; }
+}

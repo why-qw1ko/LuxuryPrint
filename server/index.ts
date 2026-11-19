@@ -1,22 +1,21 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { ServerWebSocket } from "bun";
 import { isRecord, readPrintData } from "./print-data";
+import { readReceiptPreview } from "./receipt";
 import { openStorage, type Device } from "./storage";
+import { boundedLabel, MAX_DEVICES, normalizedUsername, readBody, TEMPLATE_BODY_LIMIT, UUID, validPassword } from "./request-data";
+import { createWorkspaceApi, type Principal } from "./workspace-api";
+import { createStaticWeb } from "./web";
 
 const PAIRING_TTL = 15 * 60 * 1000;
 const SESSION_TTL = 8 * 60 * 60 * 1000;
 const ACK_TIMEOUT = 2 * 60 * 1000;
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 2_000;
 const COOKIE_NAME = "print_session";
-const MAX_DEVICES = 100;
-const MAX_QUEUE = 100;
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const ASSETS: Record<string, [string, string]> = {
-  "/": ["index.html", "text/html; charset=utf-8"],
-  "/app.css": ["app.css", "text/css; charset=utf-8"],
-  "/app.js": ["app.js", "text/javascript; charset=utf-8"],
-  "/bitmap.js": ["bitmap.js", "text/javascript; charset=utf-8"],
-  "/icons.svg": ["icons.svg", "image/svg+xml"],
-};
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const LOCAL_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const AGENT_DOWNLOAD = "/download/PrintAgent.exe";
 const CSP = [
   "default-src 'none'", "script-src 'self'", "style-src 'self'", "font-src 'self'",
@@ -24,7 +23,6 @@ const CSP = [
   "base-uri 'none'", "frame-ancestors 'none'",
 ].join("; ");
 
-type Principal = { role: "admin" } | { role: "operator"; device_id: string };
 type Session = { principal: Principal; expiresAt: number };
 
 interface SocketData {
@@ -34,7 +32,8 @@ interface SocketData {
   lastSeen?: number;
   printer?: string;
   version?: string;
-  job?: { id: string; expiresAt: number };
+  job?: { id: string; attempt: number; timer: ReturnType<typeof setTimeout> };
+  dispatchTimer?: ReturnType<typeof setTimeout>;
 }
 type DeviceSocket = ServerWebSocket<SocketData>;
 
@@ -43,6 +42,17 @@ interface ServerOptions {
   dbPath: string;
   port: number;
   hostname?: string;
+  webDirectory?: string;
+  trustLoopbackProxy?: boolean;
+  ackTimeoutMs?: number;
+}
+
+function audit(event: string, fields: Record<string, string | number> = {}) {
+  console.info(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
+}
+
+function actorId(principal: Principal): string {
+  return principal.role === "admin" ? "admin" : principal.role === "operator" ? principal.device_id : principal.user_id;
 }
 
 function digest(secret: string): string {
@@ -58,20 +68,23 @@ function newToken(prefix = ""): string {
   return prefix + randomBytes(32).toString("base64url");
 }
 
-function csrfAllowed(req: Request): boolean {
+function csrfAllowed(req: Request, target: URL, secure: boolean): boolean {
   const fetchSite = req.headers.get("sec-fetch-site");
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
   const origin = req.headers.get("origin");
   if (!origin) return true;
-  const target = new URL(req.url);
-  return origin === ((isSecure(req) ? "https://" : "http://") + target.host);
+  return origin === ((secure ? "https://" : "http://") + target.host);
 }
 
-function isSecure(req: Request): boolean {
-  return new URL(req.url).protocol === "https:" || req.headers.get("x-forwarded-proto")?.trim().toLowerCase() === "https";
+function transport(req: Request, url: URL, ip: string, trustLoopbackProxy: boolean): "secure" | "local" | "blocked" {
+  if (url.protocol === "https:") return "secure";
+  if (!LOCAL_ADDRESSES.has(ip)) return "blocked";
+  const forwarded = req.headers.get("x-forwarded-proto");
+  if (trustLoopbackProxy && forwarded !== null) return forwarded === "https" ? "secure" : "blocked";
+  return LOCAL_HOSTS.has(url.hostname) ? "local" : "blocked";
 }
 
-function responseHeaders(req: Request): Headers {
+function responseHeaders(secure: boolean): Headers {
   const headers = new Headers({
     "Cache-Control": "no-store",
     "Content-Security-Policy": CSP,
@@ -80,36 +93,18 @@ function responseHeaders(req: Request): Headers {
     "X-Frame-Options": "DENY",
     "X-Robots-Tag": "noindex",
   });
-  if (isSecure(req)) headers.set("Strict-Transport-Security", "max-age=31536000");
+  if (secure) headers.set("Strict-Transport-Security", "max-age=31536000");
   return headers;
 }
 
-function sessionCookie(req: Request, value: string, maxAge: number): string {
-  const host = new URL(req.url).hostname;
-  const local = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  const security = !local || isSecure(req) ? "; Secure" : "";
+function sessionCookie(secure: boolean, value: string, maxAge: number): string {
+  const security = secure ? "; Secure" : "";
   return COOKIE_NAME + "=" + value + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + maxAge + security;
 }
 
 function sessionToken(req: Request): string | undefined {
   const prefix = COOKIE_NAME + "=";
   return req.headers.get("cookie")?.split(";").map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length);
-}
-
-async function readBody(req: Request): Promise<Record<string, unknown> | null> {
-  if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return null;
-  try {
-    const data: unknown = await req.json();
-    return isRecord(data) ? data : null;
-  } catch {
-    return null;
-  }
-}
-
-function boundedLabel(field: unknown, maxLength: number): string | null {
-  if (typeof field !== "string") return null;
-  const value = field.trim();
-  return value.length > maxLength || /[\x00-\x1f\x7f]/.test(value) ? null : value;
 }
 
 function createLimiter() {
@@ -131,16 +126,23 @@ function createLimiter() {
   return { prune, accept };
 }
 
-export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0.0" }: ServerOptions) {
+export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0.0.1", webDirectory,
+  trustLoopbackProxy = false, ackTimeoutMs = ACK_TIMEOUT }: ServerOptions) {
   if (!adminSecret?.trim() || adminSecret.length > 1024 || adminSecret === "change-me") {
     throw new Error("请设置独立且足够长的 PRINT_API_SECRET");
   }
 
   const adminHash = digest(adminSecret);
   const store = openStorage(dbPath);
+  const staticWeb = createStaticWeb(webDirectory);
   const sockets = new Map<string, DeviceSocket>();
   const sessions = new Map<string, Session>();
   const limiter = createLimiter();
+  const workspace = createWorkspaceApi(store, (id) => {
+    for (const [token, session] of sessions) {
+      if (session.principal.role === "user" && session.principal.user_id === id) sessions.delete(token);
+    }
+  });
 
   function identity(secret: string): Principal | null {
     if (matchesDigest(secret, adminHash)) return { role: "admin" };
@@ -167,9 +169,22 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
     };
   }
 
+  function visibleDevices(principal: Principal): Device[] {
+    if (principal.role === "admin") return store.getDevices();
+    if (principal.role === "user") return store.getGrantedDevices(principal.user_id);
+    const device = store.getDevice(principal.device_id);
+    return device ? [device] : [];
+  }
+
   function issuePairing() {
     const pairingCode = randomBytes(12).toString("hex").toUpperCase();
     return { pairing_code: pairingCode, expires_at: Date.now() + PAIRING_TTL };
+  }
+
+  function invalidateDeviceSessions(id: string) {
+    for (const [token, session] of sessions) {
+      if (session.principal.role === "operator" && session.principal.device_id === id) sessions.delete(token);
+    }
   }
 
   function touchSocket(ws: DeviceSocket) {
@@ -179,13 +194,24 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
     store.seen(ws.data.deviceId, ws.data.printer ?? "", ws.data.version ?? "", now);
   }
 
+  function finish(deviceId: string, jobId: string, status: "acked" | "error" | "uncertain" | "timed_out", error: string | null) {
+    if (store.finish(deviceId, jobId, status, error)) audit("job.result", { deviceId, jobId, status });
+  }
+
+  function clearJob(ws: DeviceSocket) {
+    if (ws.data.job) clearTimeout(ws.data.job.timer);
+    ws.data.job = undefined;
+  }
+
   function detachSocket(ws: DeviceSocket) {
     clearTimeout(ws.data.authTimer);
+    clearTimeout(ws.data.dispatchTimer);
     const id = ws.data.deviceId;
     if (!id || sockets.get(id) !== ws) return;
     sockets.delete(id);
-    if (ws.data.job) store.uncertain(id, ws.data.job.id);
-    ws.data.job = undefined;
+    if (ws.data.job) finish(id, ws.data.job.id, "uncertain", "连接在确认前中断，打印结果未知");
+    clearJob(ws);
+    audit("device.offline", { deviceId: id });
   }
 
   function disconnectDevice(id: string, code: number, reason: string) {
@@ -195,14 +221,38 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
     ws.close(code, reason);
   }
 
+  function retry(id: string, jobId: string, attempt: number, reason: string) {
+    if (attempt >= MAX_ATTEMPTS) {
+      finish(id, jobId, "error", reason + "，已达到重试上限");
+    } else {
+      const delay = RETRY_DELAY_MS * 2 ** (attempt - 1);
+      if (store.requeue(id, jobId, reason, Date.now() + delay)) {
+        audit("job.retry", { deviceId: id, jobId, attempt, delayMs: delay });
+      }
+    }
+  }
+
   function dispatch(id: string) {
     const ws = sockets.get(id);
     if (!ws || ws.data.job) return;
-    const job = store.nextJob(id);
-    if (!job) return;
-    if (!store.markSent(job.id).changes) return;
+    clearTimeout(ws.data.dispatchTimer);
+    ws.data.dispatchTimer = undefined;
+    const now = Date.now();
+    const job = store.nextJob(id, now);
+    if (!job) {
+      const next = store.nextDispatchAt(id);
+      if (next != null) ws.data.dispatchTimer = setTimeout(() => dispatch(id), Math.max(1, next - now));
+      return;
+    }
+    if (!store.markSent(job.id, now)) return;
 
-    ws.data.job = { id: job.id, expiresAt: Date.now() + ACK_TIMEOUT };
+    const attempt = job.attempts + 1;
+    const timer = setTimeout(() => {
+      finish(id, job.id, "timed_out", "等待客户端回执超时，打印结果未知");
+      clearJob(ws);
+      disconnectDevice(id, 1011, "job acknowledgement timeout");
+    }, ackTimeoutMs);
+    ws.data.job = { id: job.id, attempt, timer };
     try {
       const result = ws.send(JSON.stringify({
         type: "print",
@@ -211,12 +261,25 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
       }));
       if (result === 0) {
         // Bun explicitly reports dropped messages as zero. Backpressure returns -1 and keeps the message.
-        store.requeue(job.id);
-        ws.data.job = undefined;
+        retry(id, job.id, attempt, "任务未发送到客户端");
+        clearJob(ws);
         disconnectDevice(id, 1011, "send failed");
+      } else {
+        audit("job.sent", { deviceId: id, jobId: job.id, attempt });
       }
     } catch {
       disconnectDevice(id, 1011, "send failed");
+    }
+  }
+
+  function agentError(code: unknown) {
+    switch (code) {
+      case "invalid_job": return "客户端拒绝了无效的打印数据";
+      case "spool_unavailable": return "客户端未能打开 Windows 打印队列或创建打印作业";
+      case "spool_timeout": return "Windows 打印队列提交超时，打印结果未知";
+      case "spool_uncertain": return "Windows 打印队列提交中断，打印结果未知";
+      case "journal_unavailable": return "客户端无法写入本地打印记录";
+      default: return "客户端提交打印任务失败";
     }
   }
 
@@ -248,6 +311,15 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
       ws.data = { deviceId: device.id, printer, version, connectedAt: Date.now() };
       sockets.set(device.id, ws);
       touchSocket(ws);
+      audit("device.online", { deviceId: device.id });
+      const resume = msg.resume_ack;
+      if (isRecord(resume) && typeof resume.id === "string" && UUID.test(resume.id) &&
+          (resume.status === "ok" || resume.status === "error")) {
+        const status = resume.status === "ok" ? "acked" : "error";
+        if (store.reconcile(device.id, resume.id, status, status === "acked" ? null : agentError(resume.error))) {
+          audit("job.reconciled", { deviceId: device.id, jobId: resume.id, status });
+        }
+      }
       ws.send(JSON.stringify({ type: "welcome" }));
       store.prune();
       dispatch(device.id);
@@ -257,17 +329,30 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
     const id = ws.data.deviceId;
     if (sockets.get(id) !== ws) return;
     touchSocket(ws);
-    if (msg.type !== "ack" || !ws.data.job || msg.id !== ws.data.job.id || (msg.status !== "ok" && msg.status !== "error")) return;
-    const success = msg.status === "ok";
-    // Only the assigned socket can acknowledge this device's in-flight job.
-    const error = success ? null : (boundedLabel(msg.error, 256) || "客户端提交打印任务失败");
-    store.finish(id, ws.data.job.id, success ? "acked" : "error", error);
-    ws.data.job = undefined;
+    const job = ws.data.job;
+    if (msg.type !== "ack" || !job || msg.id !== job.id) return;
+    switch (msg.status) {
+      case "ok": finish(id, job.id, "acked", null); break;
+      case "error": finish(id, job.id, "error", agentError(msg.error)); break;
+      case "uncertain": {
+        const status = msg.error === "spool_timeout" ? "timed_out" : "uncertain";
+        const reason = msg.error === "journal_unavailable" ? "客户端无法保存回执，打印结果未知"
+          : msg.error === "spool_timeout" || msg.error === "spool_uncertain" ? agentError(msg.error) : "客户端无法确认打印结果";
+        finish(id, job.id, status, reason);
+        break;
+      }
+      case "retry":
+        if (msg.error !== "spool_unavailable" && msg.error !== "journal_unavailable") return;
+        retry(id, job.id, job.attempt, agentError(msg.error));
+        break;
+      default: return;
+    }
+    clearJob(ws);
     store.prune();
     dispatch(id);
   }
 
-  async function handleRequest(req: Request, url: URL, ip: string, headers: Headers) {
+  async function handleRequest(req: Request, url: URL, ip: string, headers: Headers, secure: boolean) {
     function json(data: unknown, status = 200) {
       return Response.json(data, { status, headers });
     }
@@ -276,6 +361,15 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
     }
     const path = url.pathname;
     const method = req.method;
+    if (path === "/healthz" && (method === "GET" || method === "HEAD")) {
+      let ok = false;
+      try {
+        ok = store.check();
+      } catch {
+        audit("health.database_unavailable");
+      }
+      return method === "HEAD" ? new Response(null, { status: ok ? 200 : 503, headers }) : json({ ok }, ok ? 200 : 503);
+    }
     if (path === AGENT_DOWNLOAD && (method === "GET" || method === "HEAD")) {
       const executable = Bun.file(new URL("../PrintAgent.exe", import.meta.url));
       if (await executable.exists()) {
@@ -285,36 +379,49 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
         return new Response(method === "HEAD" ? null : executable, { headers });
       }
     }
-    const asset = Object.hasOwn(ASSETS, path) ? ASSETS[path] : undefined;
-    if (asset && (method === "GET" || method === "HEAD")) {
-      const [filename, contentType] = asset;
-      const file = Bun.file(new URL("./public/" + filename, import.meta.url));
-      if (await file.exists()) {
-        headers.set("Content-Type", contentType);
-        return new Response(method === "HEAD" ? null : file, { headers });
-      }
+    if (!path.startsWith("/api/")) {
+      return await staticWeb(req, path, headers) ?? new Response("页面不存在", { status: 404, headers });
     }
-    if (!path.startsWith("/api/")) return new Response("页面不存在", { status: 404, headers });
 
-    if (!csrfAllowed(req)) return fail("请求来源不受信任", 403);
+    if (!csrfAllowed(req, url, secure)) return fail("请求来源不受信任", 403);
     if (path === "/api/session" && method === "POST") {
       if (!limiter.accept("login:" + ip, 20)) return fail("登录尝试过多，请稍后重试", 429);
       const body = await readBody(req);
-      if (!body || typeof body.secret !== "string" || body.secret.length > 1024) return fail("请输入访问密钥", 400);
-      const principal = identity(body.secret);
-      if (!principal) return fail("访问密钥无效", 401);
+      if (!body) return fail("请输入登录信息", 400);
+      let principal: Principal | null;
+      if ("secret" in body) {
+        if (typeof body.secret !== "string" || body.secret.length > 1024 || "username" in body || "password" in body) {
+          return fail("请输入访问密钥", 400);
+        }
+        principal = identity(body.secret);
+        if (!principal) return fail("访问密钥无效", 401);
+      } else {
+        const username = normalizedUsername(body.username);
+        const password = body.password;
+        if (!username || !validPassword(password)) return fail("用户名或密码错误", 401);
+        if (!limiter.accept("login-user:" + username, 10)) return fail("登录尝试过多，请稍后重试", 429);
+        const result = await workspace.authenticate(username, password);
+        if (!result) return fail("登录请求过多，请稍后重试", 429);
+        const { credentials } = result;
+        // A password reset or deletion can finish while password verification is running.
+        const current = store.getCredentials(username);
+        if (!credentials || current?.id !== credentials.id || current.password_hash !== credentials.password_hash) {
+          return fail("用户名或密码错误", 401);
+        }
+        principal = { role: "user", user_id: credentials.id, username: credentials.username };
+      }
       const oldToken = sessionToken(req);
       if (oldToken?.length === 43) sessions.delete(digest(oldToken));
       if (sessions.size >= 1024) sessions.delete(sessions.keys().next().value!);
       const token = newToken();
       sessions.set(digest(token), { principal, expiresAt: Date.now() + SESSION_TTL });
-      headers.set("Set-Cookie", sessionCookie(req, token, SESSION_TTL / 1000));
+      headers.set("Set-Cookie", sessionCookie(secure, token, SESSION_TTL / 1000));
       return json(principal);
     }
     if (path === "/api/session" && method === "DELETE") {
       const token = sessionToken(req);
       if (token?.length === 43) sessions.delete(digest(token));
-      headers.set("Set-Cookie", sessionCookie(req, "", 0));
+      headers.set("Set-Cookie", sessionCookie(secure, "", 0));
       return json({ ok: true });
     }
     if (path === "/api/device/pair" && method === "POST") {
@@ -325,20 +432,26 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
       const token = newToken("prtdev_");
       const id = store.pair(digest(code), digest(token), Date.now());
       if (!id) return fail("配对码无效、已使用或已过期", 401);
+      audit("device.paired", { deviceId: id });
       return json({ device_id: id, device_token: token });
     }
 
     const principal = getPrincipal(req);
     if (!principal) return fail("请先登录", 401);
-    const ownDevice = principal.role === "operator" ? principal.device_id : undefined;
+    const isAdmin = principal.role === "admin";
     if (path === "/api/session" && method === "GET") return json(principal);
 
+    if (path === "/api/users" || path.startsWith("/api/users/")) {
+      return workspace.users(req, path, principal, json, fail);
+    }
+    if (path === "/api/templates" || path.startsWith("/api/templates/")) {
+      return workspace.templates(req, path, principal, () => getPrincipal(req) !== null, json, fail);
+    }
     if (path === "/api/devices" && method === "GET") {
-      const device = ownDevice ? store.getDevice(ownDevice) : null;
-      return json({ devices: (ownDevice ? (device ? [device] : []) : store.getDevices()).map(publicDevice) });
+      return json({ devices: visibleDevices(principal).map(publicDevice) });
     }
     if (path === "/api/devices" && method === "POST") {
-      if (ownDevice) return fail("需要管理员权限", 403);
+      if (!isAdmin) return fail("需要管理员权限", 403);
       const body = await readBody(req);
       const name = boundedLabel(body?.name, 80);
       if (!name) return fail("请输入 1 到 80 个字符的设备名称", 400);
@@ -346,62 +459,97 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
       const pairing = issuePairing();
       const operatorKey = newToken("prtop_");
       const device = store.createDevice(crypto.randomUUID(), name, Date.now(), digest(operatorKey), digest(pairing.pairing_code), pairing.expires_at);
+      audit("device.created", { deviceId: device.id, actorId: actorId(principal) });
       return json({ device: publicDevice(device), ...pairing, operator_key: operatorKey }, 201);
     }
 
-    const devicePath = /^\/api\/devices\/([^/]+)(\/pairing)?$/.exec(path);
+    const devicePath = /^\/api\/devices\/([^/]+)(\/pairing|\/operator-key)?$/.exec(path);
     if (devicePath && ((devicePath[2] && method === "POST") || (!devicePath[2] && method === "DELETE"))) {
-      if (ownDevice) return fail("需要管理员权限", 403);
+      if (!isAdmin) return fail("需要管理员权限", 403);
       const id = devicePath[1];
       if (!UUID.test(id)) return fail("设备不存在", 404);
-      if (devicePath[2]) {
+      if (devicePath[2] === "/operator-key") {
+        const operatorKey = newToken("prtop_");
+        if (!store.rotateOperatorKey(id, digest(operatorKey))) return fail("设备不存在", 404);
+        invalidateDeviceSessions(id);
+        audit("device.operator_key_rotated", { deviceId: id, actorId: actorId(principal) });
+        return json({ operator_key: operatorKey });
+      }
+      if (devicePath[2] === "/pairing") {
         const pairing = issuePairing();
         if (!store.renewPairing(id, digest(pairing.pairing_code), pairing.expires_at)) return fail("设备不存在", 404);
         disconnectDevice(id, 4003, "device pairing reset");
+        audit("device.pairing_reset", { deviceId: id, actorId: actorId(principal) });
         return json(pairing);
       }
       if (!store.revoke(id, Date.now())) return fail("设备不存在", 404);
       disconnectDevice(id, 4003, "device revoked");
-      for (const [token, session] of sessions) {
-        if (session.principal.role === "operator" && session.principal.device_id === id) sessions.delete(token);
-      }
+      invalidateDeviceSessions(id);
+      audit("device.revoked", { deviceId: id, actorId: actorId(principal) });
       return json({ ok: true });
+    }
+
+    if (path === "/api/print/preview" && method === "POST") {
+      const body = await readBody(req);
+      if (!getPrincipal(req)) return fail("请先登录", 401);
+      const preview = readReceiptPreview(body?.receipt);
+      return "error" in preview ? fail(preview.error, preview.status) : json(preview);
     }
 
     if (path === "/api/print" && method === "POST") {
       const body = await readBody(req);
       if (!body) return fail("请提交 JSON 格式的任务", 400);
+      if (!getPrincipal(req)) return fail("请先登录", 401);
+      const devices = visibleDevices(principal);
       let id = body.device_id;
       if (id === undefined) {
-        const devices = ownDevice ? [ownDevice] : store.getDevices().map(device => device.id);
         if (devices.length !== 1) return fail("请选择打印设备", 400);
-        [id] = devices;
+        id = devices[0].id;
       }
-      if (typeof id !== "string" || !UUID.test(id) || (ownDevice && id !== ownDevice) || !store.getDevice(id)) {
+      if (typeof id !== "string" || !UUID.test(id) || !devices.some(device => device.id === id)) {
         return fail("设备不存在", 404);
       }
-      const data = readPrintData(body, !ownDevice);
+      const key = req.headers.get("Idempotency-Key");
+      if (key !== null && !IDEMPOTENCY_KEY.test(key)) return fail("幂等键需为 1 至 128 位字母、数字、点、下划线、冒号或短横线", 400);
+      const priority = body.priority === undefined ? "normal" : body.priority;
+      if (priority !== "normal" && priority !== "urgent") return fail("任务优先级无效", 400);
+      const data = readPrintData(body, isAdmin);
       if ("error" in data) return fail(data.error, data.status);
       store.prune();
-      if (store.queueSize(id) >= MAX_QUEUE) return fail("设备队列已满，请等待已有任务处理", 409);
-      const jobId = crypto.randomUUID();
-      store.enqueue(jobId, id, data, Date.now());
+      const request = key === null ? undefined : {
+        key: digest(JSON.stringify([principal.role, actorId(principal), id, key])),
+        hash: digest(JSON.stringify([data.kind, data.content, data.raw_data, priority])),
+      };
+      const result = store.enqueue(id, data, principal, priority, request);
+      if ("error" in result) {
+        return fail(result.error === "idempotency_conflict"
+          ? "该幂等键已用于不同的打印内容或优先级" : "设备队列已满，请等待已有任务处理", 409);
+      }
+      const jobId = result.id;
+      if (!result.replayed) {
+        audit("job.created", { jobId, deviceId: id, actorId: actorId(principal), actorRole: principal.role, kind: data.kind, priority });
+      }
       dispatch(id);
-      return json({ id: jobId, status: store.getJob(jobId)!.status, agent_connected: sockets.has(id) });
+      return json({ id: jobId, status: store.getJob(jobId)!.status, agent_connected: sockets.has(id), replayed: result.replayed });
     }
-    if (path === "/api/jobs" && method === "GET") return json(store.getHistory(ownDevice));
+    if (path === "/api/jobs" && method === "GET") return json(store.getHistory(principal));
 
     const jobPath = /^\/api\/jobs\/([^/]+)$/.exec(path);
     if (jobPath && method === "DELETE") {
       const id = jobPath[1];
       const job = UUID.test(id) ? store.getJob(id) : null;
-      if (!job || (ownDevice && job.device_id !== ownDevice)) return fail("任务不存在", 404);
+      if (!job) return fail("任务不存在", 404);
+      if (principal.role === "operator" && (job.device_id !== principal.device_id || job.owner_id !== null)) {
+        return fail("任务不存在", 404);
+      }
+      if (principal.role === "user" && job.owner_id !== principal.user_id) return fail("任务不存在", 404);
       if (!store.cancel(id)) return fail("只有排队中的任务可以取消", 409);
+      audit("job.cancelled", { jobId: id, deviceId: job.device_id, actorId: actorId(principal), actorRole: principal.role });
       return json({ ok: true });
     }
 
     if (path === "/api/status" && method === "GET") {
-      const visible = ownDevice ? [store.getDevice(ownDevice)!] : store.getDevices();
+      const visible = visibleDevices(principal);
       const connected = visible.filter(device => sockets.has(device.id));
       const only = connected.length === 1 ? connected[0] : undefined;
       const socket = only ? sockets.get(only.id) : undefined;
@@ -410,7 +558,7 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
           connected: true, printer: only.printer, version: only.version,
           connectedAt: socket.data.connectedAt, lastSeen: socket.data.lastSeen,
         } : { connected: connected.length > 0 },
-        queue: store.getCounts(ownDevice),
+        queue: store.getCounts(principal),
         devices: visible.map(publicDevice),
       });
     }
@@ -418,19 +566,22 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
   }
 
   const server = Bun.serve<SocketData>({
-    port, hostname, maxRequestBodySize: 256 * 1024,
+    port, hostname, maxRequestBodySize: TEMPLATE_BODY_LIMIT,
     fetch(req, server) {
       const url = new URL(req.url);
-      const headers = responseHeaders(req);
       const ip = server.requestIP(req)?.address ?? "unknown";
+      const security = transport(req, url, ip, trustLoopbackProxy);
+      const secure = security === "secure";
+      const headers = responseHeaders(secure);
+      if (security === "blocked") return new Response("请使用 HTTPS 或 wss 访问打印服务", { status: 403, headers });
       if (url.pathname === "/ws") {
-        if (req.method !== "GET" || !csrfAllowed(req)) return new Response("请求来源不受信任", { status: 403, headers });
+        if (req.method !== "GET" || !csrfAllowed(req, url, secure)) return new Response("请求来源不受信任", { status: 403, headers });
         if (!limiter.accept("ws:" + ip, 180)) return new Response("连接过于频繁", { status: 429, headers });
         if (server.upgrade(req, { data: {} })) return;
         return new Response("需要 WebSocket 连接", { status: 400, headers });
       }
-      return handleRequest(req, url, ip, headers).catch(() => {
-        console.error("处理 HTTP 请求时发生内部错误");
+      return handleRequest(req, url, ip, headers, secure).catch(() => {
+        audit("http.internal_error", { method: req.method });
         return Response.json({ error: "服务器处理请求失败" }, { status: 500, headers });
       });
     },
@@ -458,9 +609,6 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "0.0.0
       if (session.expiresAt <= now) sessions.delete(key);
     }
     store.prune(now);
-    for (const [id, ws] of sockets) {
-      if (ws.data.job && ws.data.job.expiresAt <= now) disconnectDevice(id, 1011, "job acknowledgement timeout");
-    }
   }, 15_000);
   let stopPromise: Promise<void> | undefined;
   return {
@@ -481,10 +629,12 @@ if (import.meta.main) {
   const app = createPrintServer({
     port: Number(process.env.PRINT_SERVER_PORT ?? "9100"),
     hostname: process.env.PRINT_SERVER_HOST,
+    webDirectory: process.env.PRINT_WEB_DIST,
+    trustLoopbackProxy: process.env.PRINT_TRUST_LOOPBACK_PROXY === "1",
     dbPath: process.env.PRINT_DB_PATH || "print.sqlite",
     adminSecret: process.env.PRINT_API_SECRET ?? "",
   });
-  console.log("打印服务已启动：" + app.url.href);
+  audit("server.started", { url: app.url.href });
   function stop() {
     void app.stop().then(() => process.exit(0));
   }

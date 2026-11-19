@@ -74,8 +74,13 @@ func saveConfig(path string, cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	return writeStateFile(path, data)
+}
 
-	tmp, err := os.CreateTemp(filepath.Dir(path), "config-*.tmp")
+var moveFileExW = kernel32.NewProc("MoveFileExW")
+
+func writeStateFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "print-state-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -91,7 +96,20 @@ func saveConfig(path string, cfg *Config) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	from, err := syscall.UTF16PtrFromString(tmp.Name())
+	if err != nil {
+		return err
+	}
+	to, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	const replaceExistingAndWriteThrough = 0x01 | 0x08
+	ret, _, err := moveFileExW.Call(uintptr(unsafe.Pointer(from)), uintptr(unsafe.Pointer(to)), replaceExistingAndWriteThrough)
+	if ret == 0 {
+		return err
+	}
+	return nil
 }
 
 type dataBlob struct {

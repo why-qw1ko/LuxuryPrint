@@ -1,0 +1,10 @@
+{
+  "name": "print-workspace",
+  "private": true,
+  "scripts": {
+    "build": "bun run --cwd web build",
+    "start": "bun run --cwd server start",
+    "dev": "bun run build && bun run --cwd server dev",
+    "test": "bun test server"
+  }
+}

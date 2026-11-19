@@ -16,7 +16,7 @@ import (
 
 const (
 	AppName    = "Print Agent"
-	AppVersion = "2.0.0"
+	AppVersion = "2.1.0"
 	ConfigFile = "config.json"
 	LogFile    = "print-agent.log"
 )
@@ -38,6 +38,9 @@ var (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == spoolWorkerFlag {
+		os.Exit(runSpoolWorker(os.Args[2], os.Stdin))
+	}
 	reconfigure := flag.Bool("setup", false, "Select a printer and pair with a new code")
 	flag.Parse()
 
@@ -84,10 +87,20 @@ func main() {
 	logger.Info("Printer: %s", cfg.PrinterName)
 	logger.Info("Server:  %s", cfg.ServerURL)
 
+	journal, err := openReceiptJournal(configDir, cfg)
+	if err != nil {
+		logger.Error("Could not open the local print receipt: %v", err)
+		showError("The local print receipt cannot be read. Check the Print Agent folder in your Windows profile.")
+		return
+	}
 	gui := NewGUI(logger)
 	go gui.Run()
-	ws := NewWSClient(cfg, logger, gui)
-	go ws.Connect()
+	ws := NewWSClient(cfg, logger, gui, journal, exePath)
+	connectionDone := make(chan struct{})
+	go func() {
+		defer close(connectionDone)
+		ws.Connect()
+	}()
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
@@ -99,6 +112,7 @@ func main() {
 		logger.Info("Window closed, shutting down")
 	}
 	ws.Close()
+	<-connectionDone
 }
 
 func showError(text string) {

@@ -1,12 +1,25 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
+)
+
+const (
+	spoolWorkerFlag  = "-spool-job"
+	spoolTimeout     = 45 * time.Second
+	spoolOK          = 0
+	spoolUnavailable = 10
+	spoolUncertain   = 11
+	spoolInvalid     = 12
 )
 
 var (
@@ -46,32 +59,64 @@ func listPrinters() ([]string, error) {
 	return printers, nil
 }
 
-// printRaw hands ESC/POS bytes to the Windows print queue.
-func printRaw(printerName string, data []byte) error {
-	if len(data) == 0 {
-		return errors.New("empty print data")
+// Winspool calls may block inside the driver. A bounded worker process keeps
+// the Agent recoverable even when Windows does not return from a print call.
+func submitSpool(ctx context.Context, executable, printerName string, data []byte) (status, reason string) {
+	ctx, cancel := context.WithTimeout(ctx, spoolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, spoolWorkerFlag, printerName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.Stdin = bytes.NewReader(data)
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case spoolUnavailable:
+				return ackRetry, "spool_unavailable"
+			case spoolInvalid:
+				return ackError, "invalid_job"
+			}
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ackUncertain, "spool_timeout"
+		}
+		return ackUncertain, "spool_uncertain"
 	}
+	return ackOK, ""
+}
+
+func runSpoolWorker(printerName string, input io.Reader) int {
+	data, err := io.ReadAll(io.LimitReader(input, maxMessageBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxMessageBytes || printerName == "" {
+		return spoolInvalid
+	}
+	return printRaw(printerName, data)
+}
+
+// printRaw reports the first attempt to send bytes as the boundary beyond
+// which replay risks printing a second copy.
+func printRaw(printerName string, data []byte) int {
 	pName, err := syscall.UTF16PtrFromString(printerName)
 	if err != nil {
-		return fmt.Errorf("invalid printer name: %w", err)
+		return spoolInvalid
 	}
 
 	var printer uintptr
-	result, _, err := openPrinterW.Call(
+	result, _, _ := openPrinterW.Call(
 		uintptr(unsafe.Pointer(pName)),
 		uintptr(unsafe.Pointer(&printer)),
 		0,
 	)
 	if result == 0 {
-		return fmt.Errorf("OpenPrinter failed: %w", err)
+		return spoolUnavailable
 	}
 	defer closePrinter.Call(printer)
 
 	docName, _ := syscall.UTF16PtrFromString("Print Agent Job")
 	dataType, _ := syscall.UTF16PtrFromString("RAW")
 	info := docInfo1{pDocName: docName, pDatatype: dataType}
-	if result, _, err := startDocPrinterW.Call(printer, 1, uintptr(unsafe.Pointer(&info))); result == 0 {
-		return fmt.Errorf("StartDocPrinter failed: %w", err)
+	if result, _, _ := startDocPrinterW.Call(printer, 1, uintptr(unsafe.Pointer(&info))); result == 0 {
+		return spoolUnavailable
 	}
 	completed := false
 	defer func() {
@@ -80,38 +125,35 @@ func printRaw(printerName string, data []byte) error {
 		}
 	}()
 
-	if result, _, err := startPagePrinter.Call(printer); result == 0 {
-		return fmt.Errorf("StartPagePrinter failed: %w", err)
+	if result, _, _ := startPagePrinter.Call(printer); result == 0 {
+		return spoolUnavailable
 	}
 
 	var written uint32
-	result, _, err = writePrinter.Call(
+	result, _, _ = writePrinter.Call(
 		printer,
 		uintptr(unsafe.Pointer(&data[0])),
 		uintptr(len(data)),
 		uintptr(unsafe.Pointer(&written)),
 	)
-	if result == 0 {
-		return fmt.Errorf("WritePrinter failed: %w", err)
-	}
-	if int(written) != len(data) {
-		return fmt.Errorf("WritePrinter accepted %d of %d bytes", written, len(data))
+	if result == 0 || int(written) != len(data) {
+		return spoolUncertain
 	}
 
-	if result, _, err := endPagePrinter.Call(printer); result == 0 {
-		return fmt.Errorf("EndPagePrinter failed: %w", err)
+	if result, _, _ := endPagePrinter.Call(printer); result == 0 {
+		return spoolUncertain
 	}
-	if result, _, err := endDocPrinter.Call(printer); result == 0 {
-		return fmt.Errorf("EndDocPrinter failed: %w", err)
+	if result, _, _ := endDocPrinter.Call(printer); result == 0 {
+		return spoolUncertain
 	}
 	completed = true
-	return nil
+	return spoolOK
 }
 
-func printText(printerName, text string) error {
+func textPrintData(text string) []byte {
 	// ESC @ initializes the printer. GS V 1 requests a partial cut.
 	data := []byte{0x1B, 0x40}
 	data = append(data, text...)
 	data = append(data, '\n', '\n', '\n', '\n', 0x1D, 0x56, 0x01)
-	return printRaw(printerName, data)
+	return data
 }

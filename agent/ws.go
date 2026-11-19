@@ -14,8 +14,8 @@ import (
 const (
 	initialReconnectDelay = 2 * time.Second
 	maxReconnectDelay     = 60 * time.Second
-	pingInterval          = 20 * time.Second
-	pongTimeout           = 10 * time.Second
+	pingInterval          = 30 * time.Second
+	pongTimeout           = 15 * time.Second
 	authTimeout           = 10 * time.Second
 	writeTimeout          = 8 * time.Second
 	maxMessageBytes       = 1024 * 1024
@@ -34,35 +34,40 @@ type PrintJob struct {
 }
 
 type AgentMessage struct {
-	Type        string `json:"type"`
-	ID          string `json:"id,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Error       string `json:"error,omitempty"`
-	Printer     string `json:"printer,omitempty"`
-	Version     string `json:"version,omitempty"`
-	DeviceID    string `json:"device_id,omitempty"`
-	DeviceToken string `json:"device_token,omitempty"`
+	Type        string        `json:"type"`
+	ID          string        `json:"id,omitempty"`
+	Status      string        `json:"status,omitempty"`
+	Error       string        `json:"error,omitempty"`
+	Printer     string        `json:"printer,omitempty"`
+	Version     string        `json:"version,omitempty"`
+	DeviceID    string        `json:"device_id,omitempty"`
+	DeviceToken string        `json:"device_token,omitempty"`
+	ResumeAck   *PrintReceipt `json:"resume_ack,omitempty"`
 }
 
 type WSClient struct {
-	cfg    *Config
-	logger *Logger
-	gui    *GUI
-	ctx    context.Context
-	cancel context.CancelFunc
+	cfg        *Config
+	logger     *Logger
+	gui        *GUI
+	journal    *receiptJournal
+	executable string
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	mu   sync.Mutex
 	conn *websocket.Conn
 }
 
-func NewWSClient(cfg *Config, logger *Logger, gui *GUI) *WSClient {
+func NewWSClient(cfg *Config, logger *Logger, gui *GUI, journal *receiptJournal, executable string) *WSClient {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &WSClient{
-		cfg:    cfg,
-		logger: logger,
-		gui:    gui,
-		ctx:    ctx,
-		cancel: cancel,
+		cfg:        cfg,
+		logger:     logger,
+		gui:        gui,
+		journal:    journal,
+		executable: executable,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 }
 
@@ -139,6 +144,7 @@ func (ws *WSClient) serve(conn *websocket.Conn) (bool, error) {
 		Version:     AppVersion,
 		DeviceID:    ws.cfg.DeviceID,
 		DeviceToken: ws.cfg.DeviceToken,
+		ResumeAck:   ws.journal.resume(),
 	}); err != nil {
 		return false, err
 	}
@@ -199,6 +205,7 @@ func (ws *WSClient) ping(conn *websocket.Conn, done <-chan struct{}) {
 		select {
 		case <-ticker.C:
 			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+				conn.Close()
 				return
 			}
 		case <-done:
@@ -213,12 +220,12 @@ func (ws *WSClient) handleMessage(conn *websocket.Conn, msg ServerMessage) error
 	switch msg.Type {
 	case "print":
 		var job PrintJob
-		if msg.ID == "" || len(msg.ID) > 128 {
+		if !validJobID(msg.ID) {
 			return errors.New("server sent a print job without a valid ID")
 		}
 		if err := json.Unmarshal(msg.Data, &job); err != nil || job.ID != msg.ID {
 			ws.logger.Warn("Rejected invalid print job")
-			return sendMessage(conn, AgentMessage{Type: "ack", ID: msg.ID, Status: "error", Error: "invalid job data"})
+			return sendMessage(conn, AgentMessage{Type: "ack", ID: msg.ID, Status: ackError, Error: "invalid_job"})
 		}
 		return ws.handlePrintJob(conn, job)
 	case "ping":
@@ -237,33 +244,25 @@ func (ws *WSClient) handleMessage(conn *websocket.Conn, msg ServerMessage) error
 }
 
 func (ws *WSClient) handlePrintJob(conn *websocket.Conn, job PrintJob) error {
-	ws.logger.Info("Received print job %q", job.ID)
 	ws.gui.SetStatus(StatusPrinting)
 	defer ws.gui.SetStatus(StatusConnected)
-
-	var err error
-	switch {
-	case job.RawData != "":
-		data, decodeErr := decodeBase64(job.RawData)
-		if decodeErr != nil {
-			err = errors.New("invalid ESC/POS data")
-		} else {
-			err = printRaw(ws.cfg.PrinterName, data)
+	ws.logger.Info("event=job_received device_id=%q task_id=%q", ws.cfg.DeviceID, job.ID)
+	receipt := ws.journal.submit(job.ID, func() (status, reason string) {
+		var data []byte
+		var err error
+		switch {
+		case job.RawData != "" && job.Content == "":
+			data, err = decodeBase64(job.RawData)
+		case job.Content != "" && job.RawData == "":
+			data = textPrintData(job.Content)
 		}
-	case job.Content != "":
-		err = printText(ws.cfg.PrinterName, job.Content)
-	default:
-		err = errors.New("empty print job")
-	}
-
-	ack := AgentMessage{Type: "ack", ID: job.ID, Status: "ok"}
-	if err != nil {
-		ws.logger.Error("Print submission failed: %v", err)
-		ack.Status, ack.Error = "error", err.Error()
-	} else {
-		ws.logger.Info("Windows print queue accepted job %q", job.ID)
-	}
-	if err := sendMessage(conn, ack); err != nil {
+		if err != nil || len(data) == 0 || len(data) > maxMessageBytes {
+			return ackError, "invalid_job"
+		}
+		return submitSpool(ws.ctx, ws.executable, ws.cfg.PrinterName, data)
+	})
+	ws.logger.Info("event=job_receipt device_id=%q task_id=%q status=%q reason=%q", ws.cfg.DeviceID, job.ID, receipt.Status, receipt.Error)
+	if err := sendMessage(conn, AgentMessage{Type: "ack", ID: receipt.ID, Status: receipt.Status, Error: receipt.Error}); err != nil {
 		return fmt.Errorf("could not report print result: %w", err)
 	}
 	return nil

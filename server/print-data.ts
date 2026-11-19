@@ -1,10 +1,12 @@
 import type { JobInput } from "./storage";
+import { readReceiptCommands } from "./receipt";
 
 const MAX_WIDTH = 576;
 const MAX_HEIGHT = 2048;
 const MAX_TEXT_BYTES = 16 * 1024;
 const MAX_RAW_BYTES = 160 * 1024;
 const ROWS_PER_COMMAND = 128;
+const TEST_PAGE = "PRINT AGENT TEST\n------------------------------\n0123456789 ABCDEFG abcdefg\n!@#$%&*+-=?:()[]\n------------------------------\nEnd of test page";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -48,9 +50,16 @@ function encodeRaster(bitmap: unknown): string | null {
 }
 
 export function readPrintData(body: Record<string, unknown>, allowRaw: boolean): JobInput | { error: string; status: number } {
-  const { content, bitmap, raw_data } = body;
-  if ([content, bitmap, raw_data].filter((value) => value !== undefined).length !== 1) {
-    return { error: "请仅提交文字、黑白位图或原始打印数据中的一种", status: 400 };
+  const { content, bitmap, raw_data, receipt, test_page } = body;
+  if ([content, bitmap, raw_data, receipt, test_page].filter((value) => value !== undefined).length !== 1) {
+    return { error: "请仅提交文字、黑白位图、原始打印数据、结构化小票或试打页中的一种", status: 400 };
+  }
+  if (receipt !== undefined || test_page !== undefined) {
+    if (test_page !== undefined && test_page !== true) return { error: "试打页参数须为 true", status: 400 };
+    const commands = readReceiptCommands(test_page === true ? { text: TEST_PAGE } : receipt);
+    if (!(commands instanceof Buffer)) return commands;
+    if (commands.length > MAX_RAW_BYTES) return { error: "小票数据过大，请减少内容或份数", status: 400 };
+    return { kind: "text", content: null, raw_data: commands.toString("base64") };
   }
   if (raw_data !== undefined) {
     if (!allowRaw) return { error: "只有管理员可提交原始打印指令", status: 403 };
