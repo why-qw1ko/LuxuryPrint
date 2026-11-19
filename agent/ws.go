@@ -1,9 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"time"
 
@@ -11,289 +12,280 @@ import (
 )
 
 const (
-	InitialReconnectDelay = 2 * time.Second
-	MaxReconnectDelay     = 60 * time.Second
-	PingInterval          = 30 * time.Second
-	PongTimeout           = 10 * time.Second
+	initialReconnectDelay = 2 * time.Second
+	maxReconnectDelay     = 60 * time.Second
+	pingInterval          = 20 * time.Second
+	pongTimeout           = 10 * time.Second
+	authTimeout           = 10 * time.Second
+	writeTimeout          = 8 * time.Second
+	maxMessageBytes       = 1024 * 1024
 )
 
-// ── Messages ──
-
 type ServerMessage struct {
-	Type    string          `json:"type"`
-	ID      string          `json:"id,omitempty"`
-	Message string          `json:"message,omitempty"` // error messages
-	Data    json.RawMessage `json:"data,omitempty"`
+	Type string          `json:"type"`
+	ID   string          `json:"id,omitempty"`
+	Data json.RawMessage `json:"data,omitempty"`
 }
 
 type PrintJob struct {
-	ID       string `json:"id"`
-	Content  string `json:"content"`           // text to print
-	RawData  string `json:"raw_data,omitempty"` // base64 ESC/POS (if provided, takes priority)
+	ID      string `json:"id"`
+	Content string `json:"content"`
+	RawData string `json:"raw_data,omitempty"`
 }
 
 type AgentMessage struct {
-	Type    string `json:"type"`
-	ID      string `json:"id,omitempty"`
-	Status  string `json:"status,omitempty"`
-	Error   string `json:"error,omitempty"`
-	Printer string `json:"printer,omitempty"`
-	Version string `json:"version,omitempty"`
-	Secret  string `json:"secret,omitempty"`
+	Type        string `json:"type"`
+	ID          string `json:"id,omitempty"`
+	Status      string `json:"status,omitempty"`
+	Error       string `json:"error,omitempty"`
+	Printer     string `json:"printer,omitempty"`
+	Version     string `json:"version,omitempty"`
+	DeviceID    string `json:"device_id,omitempty"`
+	DeviceToken string `json:"device_token,omitempty"`
 }
 
-// ── WebSocket Client ──
-
 type WSClient struct {
-	cfg      *Config
-	logger   *Logger
-	gui      *GUI
-	conn     *websocket.Conn
-	mu       sync.Mutex
-	done     chan struct{}
-	closed   bool
-	attempts int
+	cfg    *Config
+	logger *Logger
+	gui    *GUI
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu   sync.Mutex
+	conn *websocket.Conn
 }
 
 func NewWSClient(cfg *Config, logger *Logger, gui *GUI) *WSClient {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &WSClient{
 		cfg:    cfg,
 		logger: logger,
 		gui:    gui,
-		done:   make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 }
 
 func (ws *WSClient) Connect() {
-	for {
-		select {
-		case <-ws.done:
-			return
-		default:
-		}
-
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = authTimeout
+	delay := initialReconnectDelay
+	for ws.ctx.Err() == nil {
 		ws.logger.Info("Connecting to %s ...", ws.cfg.ServerURL)
 		ws.gui.SetStatus(StatusConnecting)
-
-		conn, _, err := websocket.DefaultDialer.Dial(ws.cfg.ServerURL, nil)
-		if err != nil {
-			ws.attempts++
-			delay := ws.backoffDelay()
-			ws.logger.Error("Connection failed: %v", err)
-			ws.logger.Info("Retrying in %s (attempt %d)", delay.Round(time.Second), ws.attempts)
-			ws.gui.SetStatus(StatusDisconnected)
-
-			select {
-			case <-time.After(delay):
-				continue
-			case <-ws.done:
+		conn, response, err := dialer.DialContext(ws.ctx, ws.cfg.ServerURL, nil)
+		if err != nil && response != nil {
+			response.Body.Close()
+		}
+		if err == nil {
+			ws.mu.Lock()
+			if ws.ctx.Err() != nil {
+				ws.mu.Unlock()
+				conn.Close()
 				return
 			}
+			ws.conn = conn
+			ws.mu.Unlock()
+
+			var authenticated bool
+			authenticated, err = ws.serve(conn)
+			conn.Close()
+			ws.mu.Lock()
+			ws.conn = nil
+			ws.mu.Unlock()
+			if authenticated {
+				delay = initialReconnectDelay
+			}
 		}
-
-		ws.mu.Lock()
-		ws.conn = conn
-		ws.attempts = 0
-		ws.mu.Unlock()
-
-		ws.logger.Info("Connected to server")
-		ws.gui.SetStatus(StatusConnected)
-
-		// Send hello with auth
-		ws.send(AgentMessage{
-			Type:    "hello",
-			Printer: ws.cfg.PrinterName,
-			Version: AppVersion,
-			Secret:  ws.cfg.Secret,
-		})
-
-		// Read loop (blocks until disconnect)
-		ws.readLoop(conn)
-
-		// Disconnected
-		ws.logger.Warn("Disconnected from server")
-		ws.gui.SetStatus(StatusDisconnected)
-
-		ws.mu.Lock()
-		ws.conn = nil
-		ws.mu.Unlock()
-
-		// Brief pause before reconnect
-		select {
-		case <-time.After(InitialReconnectDelay):
-		case <-ws.done:
+		if ws.ctx.Err() != nil {
 			return
 		}
+
+		var closed *websocket.CloseError
+		if errors.As(err, &closed) {
+			if closed.Code == 4001 || closed.Code == 4003 {
+				ws.gui.SetStatus(StatusPairingRequired)
+				ws.logger.Error("Device credentials are no longer valid. Ask for a new pairing code, quit the tray app, and run PrintAgent.exe -setup.")
+				return
+			}
+			if closed.Code == 4000 {
+				ws.gui.SetStatus(StatusDisconnected)
+				ws.logger.Error("Another client connected with this device credential. Check the device before restarting Print Agent.")
+				return
+			}
+			ws.logger.Warn("Connection closed (code %d)", closed.Code)
+		} else if err != nil {
+			ws.logger.Warn("Connection interrupted: %v", err)
+		}
+		ws.gui.SetStatus(StatusDisconnected)
+		ws.logger.Info("Retrying in %s", delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ws.ctx.Done():
+			timer.Stop()
+			return
+		}
+		delay = min(delay*2, maxReconnectDelay)
 	}
 }
 
-func (ws *WSClient) readLoop(conn *websocket.Conn) {
-	// Set up ping/pong
-	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(PingInterval + PongTimeout))
-		return nil
-	})
-	conn.SetReadDeadline(time.Now().Add(PingInterval + PongTimeout))
+func (ws *WSClient) serve(conn *websocket.Conn) (bool, error) {
+	conn.SetReadLimit(maxMessageBytes)
+	conn.SetReadDeadline(time.Now().Add(authTimeout))
+	if err := sendMessage(conn, AgentMessage{
+		Type:        "hello",
+		Printer:     ws.cfg.PrinterName,
+		Version:     AppVersion,
+		DeviceID:    ws.cfg.DeviceID,
+		DeviceToken: ws.cfg.DeviceToken,
+	}); err != nil {
+		return false, err
+	}
 
-	// Ping ticker
-	pingDone := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(PingInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				ws.mu.Lock()
-				c := ws.conn
-				ws.mu.Unlock()
-				if c != nil {
-					if err := c.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
-						return
-					}
-				}
-			case <-pingDone:
-				return
-			case <-ws.done:
-				return
-			}
+	_, message, err := conn.ReadMessage()
+	if err != nil {
+		return false, err
+	}
+	var hello ServerMessage
+	if err := json.Unmarshal(message, &hello); err != nil {
+		return false, errors.New("invalid authentication response")
+	}
+	if hello.Type == "error" {
+		// Rejected agents receive an error frame followed by a close code.
+		_, _, err := conn.ReadMessage()
+		if err != nil {
+			return false, err
 		}
-	}()
+	}
+	if hello.Type != "welcome" {
+		return false, errors.New("server did not acknowledge device authentication")
+	}
+
+	ws.logger.Info("Device authenticated")
+	ws.gui.SetStatus(StatusConnected)
+	extendReadDeadline := func() error {
+		return conn.SetReadDeadline(time.Now().Add(pingInterval + pongTimeout))
+	}
+	conn.SetPongHandler(func(string) error { return extendReadDeadline() })
+
+	pingDone := make(chan struct{})
 	defer close(pingDone)
+	go ws.ping(conn, pingDone)
 
 	for {
+		if err := extendReadDeadline(); err != nil {
+			return true, err
+		}
 		_, message, err := conn.ReadMessage()
 		if err != nil {
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
-				ws.logger.Error("Read error: %v", err)
-			}
-			return
+			return true, err
 		}
-
 		var msg ServerMessage
 		if err := json.Unmarshal(message, &msg); err != nil {
-			ws.logger.Error("Invalid message from server: %v", err)
+			ws.logger.Warn("Ignored invalid message from server")
 			continue
 		}
-
-		ws.handleMessage(msg)
+		if err := ws.handleMessage(conn, msg); err != nil {
+			return true, err
+		}
 	}
 }
 
-func (ws *WSClient) handleMessage(msg ServerMessage) {
-	switch msg.Type {
-	case "welcome":
-		ws.logger.Info("Server accepted connection")
-
-	case "error":
-		ws.logger.Error("Server error: %s", msg.Message)
-		if msg.Message == "invalid secret" {
-			ws.logger.Error("The connection secret is wrong. Delete config.json and restart to reconfigure.")
-		}
-
-	case "print":
-		var job PrintJob
-		if err := json.Unmarshal(msg.Data, &job); err != nil {
-			ws.logger.Error("Invalid print job: %v", err)
-			ws.sendAck(msg.ID, "error", "invalid job data")
+func (ws *WSClient) ping(conn *websocket.Conn, done <-chan struct{}) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+				return
+			}
+		case <-done:
+			return
+		case <-ws.ctx.Done():
 			return
 		}
-		ws.handlePrintJob(job)
+	}
+}
 
+func (ws *WSClient) handleMessage(conn *websocket.Conn, msg ServerMessage) error {
+	switch msg.Type {
+	case "print":
+		var job PrintJob
+		if msg.ID == "" || len(msg.ID) > 128 {
+			return errors.New("server sent a print job without a valid ID")
+		}
+		if err := json.Unmarshal(msg.Data, &job); err != nil || job.ID != msg.ID {
+			ws.logger.Warn("Rejected invalid print job")
+			return sendMessage(conn, AgentMessage{Type: "ack", ID: msg.ID, Status: "error", Error: "invalid job data"})
+		}
+		return ws.handlePrintJob(conn, job)
 	case "ping":
-		ws.send(AgentMessage{Type: "pong"})
-
+		return sendMessage(conn, AgentMessage{Type: "pong"})
 	case "status":
-		ws.logger.Info("Server requested status check")
-		ws.send(AgentMessage{
+		return sendMessage(conn, AgentMessage{
 			Type:    "status",
 			Printer: ws.cfg.PrinterName,
 			Status:  "ready",
 			Version: AppVersion,
 		})
-
 	default:
-		ws.logger.Warn("Unknown message type: %s", msg.Type)
+		ws.logger.Warn("Ignored unexpected server message")
+		return nil
 	}
 }
 
-func (ws *WSClient) handlePrintJob(job PrintJob) {
-	ws.logger.Info("Received print job: %s", job.ID)
+func (ws *WSClient) handlePrintJob(conn *websocket.Conn, job PrintJob) error {
+	ws.logger.Info("Received print job %q", job.ID)
 	ws.gui.SetStatus(StatusPrinting)
+	defer ws.gui.SetStatus(StatusConnected)
 
 	var err error
-	if job.RawData != "" {
-		// Base64 encoded raw ESC/POS data
-		ws.logger.Info("Printing raw data (%d bytes encoded)", len(job.RawData))
-		decoded, decErr := decodeBase64(job.RawData)
-		if decErr != nil {
-			ws.logger.Error("Failed to decode raw data: %v", decErr)
-			ws.sendAck(job.ID, "error", fmt.Sprintf("decode error: %v", decErr))
-			ws.gui.SetStatus(StatusConnected)
-			return
+	switch {
+	case job.RawData != "":
+		data, decodeErr := decodeBase64(job.RawData)
+		if decodeErr != nil {
+			err = errors.New("invalid ESC/POS data")
+		} else {
+			err = printRaw(ws.cfg.PrinterName, data)
 		}
-		err = printRaw(ws.cfg.PrinterName, decoded, ws.logger)
-	} else if job.Content != "" {
-		ws.logger.Info("Printing text (%d chars)", len(job.Content))
-		err = printText(ws.cfg.PrinterName, job.Content, ws.logger)
-	} else {
-		ws.logger.Warn("Empty print job, skipping")
-		ws.sendAck(job.ID, "error", "empty job")
-		ws.gui.SetStatus(StatusConnected)
-		return
+	case job.Content != "":
+		err = printText(ws.cfg.PrinterName, job.Content)
+	default:
+		err = errors.New("empty print job")
 	}
 
+	ack := AgentMessage{Type: "ack", ID: job.ID, Status: "ok"}
 	if err != nil {
-		ws.logger.Error("Print failed: %v", err)
-		ws.sendAck(job.ID, "error", err.Error())
+		ws.logger.Error("Print submission failed: %v", err)
+		ack.Status, ack.Error = "error", err.Error()
 	} else {
-		ws.logger.Info("Print job %s completed", job.ID)
-		ws.sendAck(job.ID, "ok", "")
+		ws.logger.Info("Windows print queue accepted job %q", job.ID)
 	}
-
-	ws.gui.SetStatus(StatusConnected)
+	if err := sendMessage(conn, ack); err != nil {
+		return fmt.Errorf("could not report print result: %w", err)
+	}
+	return nil
 }
 
-func (ws *WSClient) sendAck(jobID, status, errMsg string) {
-	ws.send(AgentMessage{
-		Type:   "ack",
-		ID:     jobID,
-		Status: status,
-		Error:  errMsg,
-	})
-}
-
-func (ws *WSClient) send(msg AgentMessage) {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-	if ws.conn == nil {
-		return
+func sendMessage(conn *websocket.Conn, message AgentMessage) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
 	}
-	if err := ws.conn.WriteJSON(msg); err != nil {
-		ws.logger.Error("Send failed: %v", err)
-	}
+	return conn.WriteJSON(message)
 }
 
 func (ws *WSClient) Close() {
+	ws.cancel()
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	if ws.closed {
-		return
-	}
-	ws.closed = true
-	close(ws.done)
 	if ws.conn != nil {
-		ws.conn.WriteMessage(
+		ws.conn.WriteControl(
 			websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(500*time.Millisecond),
 		)
 		ws.conn.Close()
 	}
-}
-
-func (ws *WSClient) backoffDelay() time.Duration {
-	delay := float64(InitialReconnectDelay) * math.Pow(2, float64(ws.attempts-1))
-	if delay > float64(MaxReconnectDelay) {
-		delay = float64(MaxReconnectDelay)
-	}
-	return time.Duration(delay)
 }

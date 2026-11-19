@@ -16,6 +16,7 @@ const (
 	StatusConnecting
 	StatusConnected
 	StatusPrinting
+	StatusPairingRequired
 )
 
 func (s ConnectionStatus) String() string {
@@ -28,6 +29,8 @@ func (s ConnectionStatus) String() string {
 		return "CONNECTED - READY"
 	case StatusPrinting:
 		return "PRINTING..."
+	case StatusPairingRequired:
+		return "PAIRING REQUIRED"
 	default:
 		return "UNKNOWN"
 	}

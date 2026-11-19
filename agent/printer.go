@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -14,6 +15,7 @@ var (
 	closePrinter     = winspoolDll.NewProc("ClosePrinter")
 	startDocPrinterW = winspoolDll.NewProc("StartDocPrinterW")
 	endDocPrinter    = winspoolDll.NewProc("EndDocPrinter")
+	abortPrinter     = winspoolDll.NewProc("AbortPrinter")
 	startPagePrinter = winspoolDll.NewProc("StartPagePrinter")
 	endPagePrinter   = winspoolDll.NewProc("EndPagePrinter")
 	writePrinter     = winspoolDll.NewProc("WritePrinter")
@@ -25,10 +27,9 @@ type docInfo1 struct {
 	pDatatype   *uint16
 }
 
-// listPrinters uses PowerShell to reliably enumerate installed printers
 func listPrinters() ([]string, error) {
-	cmd := exec.Command("powershell", "-NoProfile", "-Command",
-		"Get-Printer | Select-Object -ExpandProperty Name")
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+		"$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Printer | Select-Object -ExpandProperty Name")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
 	if err != nil {
@@ -36,7 +37,7 @@ func listPrinters() ([]string, error) {
 	}
 
 	var printers []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for _, line := range strings.Split(string(out), "\n") {
 		name := strings.TrimSpace(line)
 		if name != "" {
 			printers = append(printers, name)
@@ -45,88 +46,72 @@ func listPrinters() ([]string, error) {
 	return printers, nil
 }
 
-// printerExists checks if a printer with the given name is installed
-func printerExists(name string) bool {
-	printers, err := listPrinters()
-	if err != nil {
-		return false
+// printRaw hands ESC/POS bytes to the Windows print queue.
+func printRaw(printerName string, data []byte) error {
+	if len(data) == 0 {
+		return errors.New("empty print data")
 	}
-	for _, p := range printers {
-		if strings.EqualFold(p, name) {
-			return true
-		}
-	}
-	return false
-}
-
-// printRaw sends raw data (ESC/POS or plain text) to a printer via Windows Spooler API
-func printRaw(printerName string, data []byte, logger *Logger) error {
 	pName, err := syscall.UTF16PtrFromString(printerName)
 	if err != nil {
 		return fmt.Errorf("invalid printer name: %w", err)
 	}
 
-	var hPrinter uintptr
-	ret, _, _ := openPrinterW.Call(
+	var printer uintptr
+	result, _, err := openPrinterW.Call(
 		uintptr(unsafe.Pointer(pName)),
-		uintptr(unsafe.Pointer(&hPrinter)),
+		uintptr(unsafe.Pointer(&printer)),
 		0,
 	)
-	if ret == 0 {
-		return fmt.Errorf("OpenPrinter failed for %q — is the printer connected and turned on?", printerName)
+	if result == 0 {
+		return fmt.Errorf("OpenPrinter failed: %w", err)
 	}
-	defer closePrinter.Call(hPrinter)
+	defer closePrinter.Call(printer)
 
 	docName, _ := syscall.UTF16PtrFromString("Print Agent Job")
 	dataType, _ := syscall.UTF16PtrFromString("RAW")
-	doc := docInfo1{
-		pDocName:    docName,
-		pOutputFile: nil,
-		pDatatype:   dataType,
+	info := docInfo1{pDocName: docName, pDatatype: dataType}
+	if result, _, err := startDocPrinterW.Call(printer, 1, uintptr(unsafe.Pointer(&info))); result == 0 {
+		return fmt.Errorf("StartDocPrinter failed: %w", err)
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			abortPrinter.Call(printer)
+		}
+	}()
 
-	ret, _, _ = startDocPrinterW.Call(hPrinter, 1, uintptr(unsafe.Pointer(&doc)))
-	if ret == 0 {
-		return fmt.Errorf("StartDocPrinter failed — printer may be busy or offline")
+	if result, _, err := startPagePrinter.Call(printer); result == 0 {
+		return fmt.Errorf("StartPagePrinter failed: %w", err)
 	}
-	defer endDocPrinter.Call(hPrinter)
-
-	ret, _, _ = startPagePrinter.Call(hPrinter)
-	if ret == 0 {
-		return fmt.Errorf("StartPagePrinter failed")
-	}
-	defer endPagePrinter.Call(hPrinter)
 
 	var written uint32
-	ret, _, _ = writePrinter.Call(
-		hPrinter,
+	result, _, err = writePrinter.Call(
+		printer,
 		uintptr(unsafe.Pointer(&data[0])),
 		uintptr(len(data)),
 		uintptr(unsafe.Pointer(&written)),
 	)
-	if ret == 0 {
-		return fmt.Errorf("WritePrinter failed — sent 0/%d bytes", len(data))
+	if result == 0 {
+		return fmt.Errorf("WritePrinter failed: %w", err)
 	}
-
 	if int(written) != len(data) {
-		logger.Warn("Partial write: sent %d/%d bytes", written, len(data))
+		return fmt.Errorf("WritePrinter accepted %d of %d bytes", written, len(data))
 	}
 
+	if result, _, err := endPagePrinter.Call(printer); result == 0 {
+		return fmt.Errorf("EndPagePrinter failed: %w", err)
+	}
+	if result, _, err := endDocPrinter.Call(printer); result == 0 {
+		return fmt.Errorf("EndDocPrinter failed: %w", err)
+	}
+	completed = true
 	return nil
 }
 
-// printText wraps plain text in basic ESC/POS commands for thermal printers
-func printText(printerName string, text string, logger *Logger) error {
-	var buf []byte
-
-	// ESC @ — Initialize printer
-	buf = append(buf, 0x1B, 0x40)
-	// Text content
-	buf = append(buf, []byte(text)...)
-	// Feed lines + partial cut
-	buf = append(buf, '\n', '\n', '\n', '\n')
-	// GS V 1 — Partial cut (if supported)
-	buf = append(buf, 0x1D, 0x56, 0x01)
-
-	return printRaw(printerName, buf, logger)
+func printText(printerName, text string) error {
+	// ESC @ initializes the printer. GS V 1 requests a partial cut.
+	data := []byte{0x1B, 0x40}
+	data = append(data, text...)
+	data = append(data, '\n', '\n', '\n', '\n', 0x1D, 0x56, 0x01)
+	return printRaw(printerName, data)
 }

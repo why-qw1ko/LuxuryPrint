@@ -1,29 +1,30 @@
 package main
 
 import (
-	"encoding/json"
+	"bufio"
+	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"unsafe"
 )
 
 const (
 	AppName    = "Print Agent"
-	AppVersion = "1.1.0"
+	AppVersion = "2.0.0"
 	ConfigFile = "config.json"
 	LogFile    = "print-agent.log"
 )
 
-type Config struct {
-	ServerURL   string `json:"server_url"`
-	PrinterName string `json:"printer_name"`
-	Secret      string `json:"secret"`
-}
-
-const ERROR_ALREADY_EXISTS syscall.Errno = 183
+const (
+	errorAlreadyExists syscall.Errno = 183
+	enableEchoInput                  = 0x0004
+)
 
 var (
 	procCreateMutexW   = kernel32.NewProc("CreateMutexW")
@@ -32,132 +33,171 @@ var (
 	setConsoleTitleW   = kernel32.NewProc("SetConsoleTitleW")
 	setConsoleOutputCP = kernel32.NewProc("SetConsoleOutputCP")
 	setConsoleCP       = kernel32.NewProc("SetConsoleCP")
+	setConsoleMode     = kernel32.NewProc("SetConsoleMode")
+	messageBoxW        = user32.NewProc("MessageBoxW")
 )
 
 func main() {
-	// ── Singleton check — only one instance allowed ──
+	reconfigure := flag.Bool("setup", false, "Select a printer and pair with a new code")
+	flag.Parse()
+
 	mutexName, _ := syscall.UTF16PtrFromString("Global\\PrintAgent_100glasses")
 	handle, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
 	if handle == 0 {
-		os.Exit(1)
+		showError("Could not start Print Agent.")
+		return
 	}
 	defer syscall.CloseHandle(syscall.Handle(handle))
-	if err.(syscall.Errno) == ERROR_ALREADY_EXISTS {
-		// Another instance is running — exit silently
-		os.Exit(0)
+	if err == errorAlreadyExists {
+		if *reconfigure {
+			showError("Quit Print Agent from its tray menu, then run PrintAgent.exe -setup again.")
+		}
+		return
 	}
 
-	exePath, err2 := os.Executable()
-	if err2 != nil {
-		os.Exit(1)
-	}
-	appDir := filepath.Dir(exePath)
-
-	// ── Logger ──
-	logger := NewLogger(filepath.Join(appDir, LogFile))
-	defer logger.Close()
-
-	logger.Info("─────────────────────────────────────────")
-	logger.Info("%s v%s starting", AppName, AppVersion)
-	logger.Info("─────────────────────────────────────────")
-
-	// ── Config ──
-	configPath := filepath.Join(appDir, ConfigFile)
-	cfg, err := loadConfig(configPath)
+	exePath, err := os.Executable()
 	if err != nil {
-		logger.Info("No config found, running first-time setup")
-		cfg = &Config{}
+		showError("Could not locate the running executable.")
+		return
+	}
+	configDir, err := userConfigDir()
+	if err != nil {
+		showError("Could not open the Print Agent folder in your Windows profile.")
+		return
 	}
 
-	// ── First-run setup (needs console for user input) ──
-	needsSetup := cfg.ServerURL == "" || cfg.PrinterName == "" || cfg.Secret == "" || !printerExists(cfg.PrinterName)
-	if needsSetup {
-		// Allocate a console window for interactive setup (since we build with -H windowsgui)
-		allocConsole.Call()
-		setConsoleOutputCP.Call(65001) // UTF-8
-		setConsoleCP.Call(65001)
-		// Reopen stdin/stdout/stderr to the new console
-		reopenConsoleIO()
-		title, _ := syscall.UTF16PtrFromString(AppName + " — Setup")
-		setConsoleTitleW.Call(uintptr(unsafe.Pointer(title)))
+	logger := NewLogger(filepath.Join(configDir, LogFile))
+	defer logger.Close()
+	logger.Info("%s v%s starting", AppName, AppVersion)
 
-		if cfg.PrinterName == "" || !printerExists(cfg.PrinterName) {
-			if cfg.PrinterName != "" {
-				logger.Warn("Saved printer %q not found, please select again", cfg.PrinterName)
-				fmt.Printf("\nPreviously selected printer %q was not found.\n", cfg.PrinterName)
-			}
-			printers, err := listPrinters()
-			if err != nil {
-				logger.Error("Failed to list printers: %v", err)
-				fmt.Printf("\nERROR: Could not list printers: %v\n", err)
-				fmt.Println("Make sure a printer is connected and try again.")
-				waitForEnter()
-				os.Exit(1)
-			}
-			if len(printers) == 0 {
-				logger.Error("No printers found")
-				fmt.Println("\nERROR: No printers found. Connect your printer and try again.")
-				waitForEnter()
-				os.Exit(1)
-			}
-
-			logger.Info("Found %d printer(s)", len(printers))
-			selected := promptPrinterSelection(printers)
-			cfg.PrinterName = selected
-			logger.Info("Selected printer: %s", selected)
+	configPath := filepath.Join(configDir, ConfigFile)
+	legacyPath := filepath.Join(filepath.Dir(exePath), ConfigFile)
+	cfg, err := prepareConfig(configPath, legacyPath, *reconfigure, logger)
+	if err != nil {
+		if !errors.Is(err, errSetupCancelled) {
+			logger.Error("Setup failed: %v", err)
+			showError(err.Error())
 		}
-
-		if cfg.ServerURL == "" {
-			cfg.ServerURL = promptServerURL()
-			logger.Info("Server URL: %s", cfg.ServerURL)
-		}
-
-		if cfg.Secret == "" {
-			cfg.Secret = promptSecret()
-			logger.Info("Secret configured")
-		}
-
-		// Save and close console
-		if err := saveConfig(configPath, cfg); err != nil {
-			logger.Error("Failed to save config: %v", err)
-		} else {
-			logger.Info("Config saved")
-		}
-
-		fmt.Println("\nSetup complete! The print agent will now start.")
-		fmt.Println("You can close this window — the agent runs in the system tray.")
-		freeConsole.Call()
+		return
 	}
 
 	logger.Info("Printer: %s", cfg.PrinterName)
 	logger.Info("Server:  %s", cfg.ServerURL)
 
-	// ── Start GUI (status window + tray icon) ──
 	gui := NewGUI(logger)
 	go gui.Run()
-
-	// ── Start WebSocket client ──
 	ws := NewWSClient(cfg, logger, gui)
 	go ws.Connect()
 
-	// ── Wait for shutdown ──
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
 	select {
-	case sig := <-sigChan:
+	case sig := <-signals:
 		logger.Info("Received signal %v, shutting down", sig)
 	case <-gui.Done():
 		logger.Info("Window closed, shutting down")
 	}
-
 	ws.Close()
-	logger.Info("Goodbye")
 }
 
-// reopenConsoleIO reconnects stdin/stdout/stderr to the allocated console
-func reopenConsoleIO() {
-	// After AllocConsole, we need to reopen the standard handles
+func showError(text string) {
+	title, _ := syscall.UTF16PtrFromString(AppName)
+	message, _ := syscall.UTF16PtrFromString(text)
+	messageBoxW.Call(0, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), 0x10)
+}
+
+var errSetupCancelled = errors.New("setup cancelled")
+
+func prepareConfig(configPath, legacyPath string, reconfigure bool, logger *Logger) (*Config, error) {
+	cfg, err := loadConfig(configPath)
+	if errors.Is(err, os.ErrNotExist) && legacyPath != configPath {
+		legacy, legacyErr := loadConfig(legacyPath)
+		if legacyErr == nil {
+			// Keep the printer and URL from the portable version. Never reuse
+			// its shared secret or any credential saved beside the executable.
+			cfg = &Config{PrinterName: legacy.PrinterName, ServerURL: legacy.ServerURL}
+			err = nil
+			logger.Info("Found settings from the portable version")
+		}
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !reconfigure {
+		return nil, errors.New("Could not read the saved configuration. Quit and run PrintAgent.exe -setup to pair again.")
+	}
+	if cfg == nil {
+		cfg = &Config{}
+	}
+
+	serverURL, pairURL, urlErr := serverEndpoints(cfg.ServerURL)
+	if !reconfigure && urlErr == nil && cfg.PrinterName != "" && cfg.DeviceID != "" && cfg.DeviceToken != "" {
+		cfg.ServerURL = serverURL
+		return cfg, nil
+	}
+
+	allocConsole.Call()
+	defer freeConsole.Call()
+	setConsoleOutputCP.Call(65001)
+	setConsoleCP.Call(65001)
+	defer reopenConsoleIO()()
+	title, _ := syscall.UTF16PtrFromString(AppName + " Setup")
+	setConsoleTitleW.Call(uintptr(unsafe.Pointer(title)))
+
+	fmt.Println("Print Agent Setup")
+	fmt.Println("Pair this computer with a device created in the print server dashboard.")
+	input := bufio.NewScanner(os.Stdin)
+
+	printers, err := listPrinters()
+	if err != nil {
+		return nil, fmt.Errorf("Could not list installed printers: %w", err)
+	}
+	if len(printers) == 0 {
+		return nil, errors.New("No printers are installed in Windows. Add your printer and start Print Agent again.")
+	}
+	savedPrinter := selectedPrinter(printers, cfg.PrinterName)
+	if reconfigure || savedPrinter == "" {
+		cfg.PrinterName, err = promptPrinter(input, printers, savedPrinter)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		cfg.PrinterName = savedPrinter
+		fmt.Printf("Using the saved printer: %s\n", savedPrinter)
+	}
+
+	if reconfigure || urlErr != nil {
+		serverURL, pairURL, err = promptServer(input, serverURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cfg.ServerURL = serverURL
+
+	fmt.Printf("Server: %s\n", serverURL)
+	fmt.Println("Enter the one-time pairing code from the dashboard.")
+	fmt.Print("> ")
+	restoreEcho := hideConsoleInput()
+	entered := input.Scan()
+	restoreEcho()
+	fmt.Println()
+	if !entered || strings.TrimSpace(input.Text()) == "" {
+		return nil, errSetupCancelled
+	}
+	fmt.Println("Pairing with the print server...")
+	cfg.DeviceID, cfg.DeviceToken, err = pairDevice(pairURL, strings.TrimSpace(input.Text()))
+	if err != nil {
+		return nil, err
+	}
+	if err := saveConfig(configPath, cfg); err != nil {
+		logger.Error("Could not save the new device configuration: %v", err)
+		return nil, errors.New("Pairing succeeded, but the profile could not save the credentials. Ask the administrator to issue a new code after fixing profile access.")
+	}
+
+	logger.Info("Device paired and configuration saved")
+	return cfg, nil
+}
+
+func reopenConsoleIO() func() {
+	stdin, stdout, stderr := os.Stdin, os.Stdout, os.Stderr
 	conin, _ := os.OpenFile("CONIN$", os.O_RDONLY, 0)
 	conout, _ := os.OpenFile("CONOUT$", os.O_WRONLY, 0)
 	if conin != nil {
@@ -167,78 +207,79 @@ func reopenConsoleIO() {
 		os.Stdout = conout
 		os.Stderr = conout
 	}
-}
-
-// ── Config helpers ──
-
-func loadConfig(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
-}
-
-func saveConfig(path string, cfg *Config) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0644)
-}
-
-func waitForEnter() {
-	fmt.Println("\nPress Enter to exit...")
-	fmt.Scanln()
-}
-
-func promptPrinterSelection(printers []string) string {
-	fmt.Println()
-	fmt.Println("+---------------------------------------+")
-	fmt.Println("|        Print Agent Setup               |")
-	fmt.Println("+---------------------------------------+")
-	fmt.Println("|  Select your printer:                  |")
-	fmt.Println("+---------------------------------------+")
-	for i, p := range printers {
-		fmt.Printf("  [%d] %s\n", i+1, p)
-	}
-	fmt.Println()
-
-	for {
-		fmt.Printf("Enter number (1-%d): ", len(printers))
-		var choice int
-		_, err := fmt.Scanln(&choice)
-		if err != nil || choice < 1 || choice > len(printers) {
-			fmt.Println("Invalid choice, try again.")
-			continue
+	return func() {
+		os.Stdin, os.Stdout, os.Stderr = stdin, stdout, stderr
+		if conin != nil {
+			conin.Close()
 		}
-		return printers[choice-1]
+		if conout != nil {
+			conout.Close()
+		}
 	}
 }
 
-func promptServerURL() string {
-	fmt.Println("\nEnter print server URL (e.g. wss://print.example.com/ws):")
-	fmt.Print("> ")
-	var url string
-	fmt.Scanln(&url)
-	if url == "" {
-		url = "wss://print.example.com/ws"
-		fmt.Printf("Using default: %s\n", url)
+func hideConsoleInput() func() {
+	handle := syscall.Handle(os.Stdin.Fd())
+	var mode uint32
+	if syscall.GetConsoleMode(handle, &mode) != nil {
+		return func() {}
 	}
-	return url
+	setConsoleMode.Call(uintptr(handle), uintptr(mode&^enableEchoInput))
+	return func() { setConsoleMode.Call(uintptr(handle), uintptr(mode)) }
 }
 
-func promptSecret() string {
-	fmt.Println("\nEnter the connection secret (provided by the server admin):")
-	fmt.Print("> ")
-	var secret string
-	fmt.Scanln(&secret)
-	if secret == "" {
-		fmt.Println("WARNING: No secret entered. The server will reject this connection.")
+func selectedPrinter(printers []string, name string) string {
+	for _, printer := range printers {
+		if strings.EqualFold(printer, name) {
+			return printer
+		}
 	}
-	return secret
+	return ""
+}
+
+func promptPrinter(input *bufio.Scanner, printers []string, previous string) (string, error) {
+	fmt.Println("Select an installed printer:")
+	for index, printer := range printers {
+		fmt.Printf("  [%d] %s\n", index+1, printer)
+	}
+	if previous != "" {
+		fmt.Printf("Press Enter to keep %s.\n", previous)
+	}
+	for {
+		fmt.Print("> ")
+		if !input.Scan() {
+			return "", errSetupCancelled
+		}
+		value := strings.TrimSpace(input.Text())
+		if value == "" && previous != "" {
+			return previous, nil
+		}
+		choice, err := strconv.Atoi(value)
+		if err == nil && choice >= 1 && choice <= len(printers) {
+			return printers[choice-1], nil
+		}
+		fmt.Printf("Enter a number from 1 to %d.\n", len(printers))
+	}
+}
+
+func promptServer(input *bufio.Scanner, previous string) (string, string, error) {
+	fmt.Println("Enter the server URL (for example, https://print.example.com).")
+	if previous != "" {
+		fmt.Printf("Press Enter to keep %s.\n", previous)
+	}
+	for {
+		fmt.Print("> ")
+		if !input.Scan() {
+			return "", "", errSetupCancelled
+		}
+		value := strings.TrimSpace(input.Text())
+		if value == "" {
+			value = previous
+		}
+		wsURL, pairURL, err := serverEndpoints(value)
+		if err == nil {
+			return wsURL, pairURL, nil
+		}
+		fmt.Println(err)
+	}
 }

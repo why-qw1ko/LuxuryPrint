@@ -6,3 +6,6 @@ dist/
 .env
 ecosystem.config.cjs
 server/logs/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
