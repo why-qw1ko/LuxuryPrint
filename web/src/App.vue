@@ -15,18 +15,15 @@ const logoutError = ref('')
 const signingOut = ref(false)
 const pages = [
   { to: '/print', label: '创建任务', icon: IconPrinter },
-  { to: '/templates', label: '打印模板', icon: IconFile, templates: true },
+  { to: '/templates', label: '打印模板', icon: IconFile },
   { to: '/devices', label: '设备状态', icon: IconDesktop },
   { to: '/jobs', label: '任务历史', icon: IconHistory },
   { to: '/users', label: '用户管理', icon: IconUserGroup, admin: true },
 ]
-const visiblePages = computed(() => pages.filter((page) =>
-  (!page.admin || session.value?.role === 'admin') && (!page.templates || session.value?.role !== 'operator'),
-))
+const visiblePages = computed(() => pages.filter((page) => !page.admin || session.value?.role === 'admin'))
 const identity = computed(() => {
   if (session.value?.role === 'admin') return '管理员'
-  if (session.value?.role === 'user') return session.value.username
-  return '设备访问'
+  return session.value?.username ?? ''
 })
 
 onMounted(async () => {

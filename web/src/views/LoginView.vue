@@ -18,7 +18,7 @@ async function submit() {
   if (busy.value) return
   const account = method.value === 'account'
   if (account ? !username.value.trim() || !password.value : !secret.value) {
-    error.value = account ? '请输入用户名和密码。' : '请输入访问密钥。'
+    error.value = account ? '请输入用户名和密码。' : '请输入管理员密钥。'
     return
   }
   busy.value = true
@@ -50,7 +50,7 @@ async function submit() {
         <div class="field-stack"><label for="username">用户名</label><a-input v-model="username" :input-attrs="{ id: 'username', name: 'username', autocomplete: 'username' }" :max-length="32" :disabled="busy" placeholder="输入用户名" /></div>
         <div class="field-stack"><label for="password">密码</label><a-input-password v-model="password" :input-attrs="{ id: 'password', name: 'password', autocomplete: 'current-password' }" :max-length="128" :disabled="busy" placeholder="输入密码" /></div>
       </template>
-      <div v-else class="field-stack"><label for="access-key">访问密钥</label><a-input-password v-model="secret" :input-attrs="{ id: 'access-key', autocomplete: 'current-password' }" :max-length="1024" :disabled="busy" placeholder="输入管理员或旧版设备密钥" /></div>
+      <div v-else class="field-stack"><label for="access-key">管理员密钥</label><a-input-password v-model="secret" :input-attrs="{ id: 'access-key', autocomplete: 'current-password' }" :max-length="1024" :disabled="busy" placeholder="输入管理员密钥" /></div>
       <a-alert v-if="error || sessionError" type="error" role="alert">{{ error || sessionError }}</a-alert>
       <a-button type="primary" html-type="submit" :loading="busy" long>登录<IconArrowRight aria-hidden="true" /></a-button>
     </form>

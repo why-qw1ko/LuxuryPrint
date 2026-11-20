@@ -1,7 +1,6 @@
 export type Session =
   | { role: 'admin' }
   | { role: 'user'; user_id: string; username: string }
-  | { role: 'operator'; device_id: string }
 
 export interface Device {
   id: string

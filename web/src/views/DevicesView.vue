@@ -8,7 +8,6 @@ import './management.css'
 
 interface PairingInfo {
   pairing_code: string
-  operator_key?: string
   expires_at: number
 }
 
@@ -206,17 +205,6 @@ async function copyValue(inputId: string) {
             </div>
             <p class="muted">有效期至 {{ dateLabel(dialog.pairing.expires_at) }}，使用后立即失效。</p>
           </div>
-          <details v-if="dialog.pairing.operator_key">
-            <summary class="muted">旧版访问密钥</summary>
-            <div class="management-field">
-              <label for="managed-operator-key">旧版访问密钥</label>
-              <div class="management-copy">
-                <input id="managed-operator-key" :value="dialog.pairing.operator_key" readonly>
-                <a-button aria-label="复制旧版访问密钥" @click="copyValue('managed-operator-key')"><template #icon><IconCopy /></template>复制</a-button>
-              </div>
-              <p class="muted">新用户通过「用户管理」创建账号并分配设备。旧版密钥关闭窗口后不会再次显示。</p>
-            </div>
-          </details>
           <p v-if="clipboardStatus" role="status">{{ clipboardStatus }}</p>
         </template>
         <a-alert v-if="dialogError" type="error">{{ dialogError }}</a-alert>

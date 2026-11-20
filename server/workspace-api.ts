@@ -89,7 +89,6 @@ export function createWorkspaceApi(store: Store, invalidateUserSessions: (id: st
   }
 
   async function templates(req: Request, path: string, principal: Principal, isSignedIn: () => boolean, json: Json, fail: Fail) {
-    if (principal.role === "operator") return fail("请使用用户账号登录后管理模板", 403);
     const owner = principal.role === "admin" ? ADMIN_OWNER : principal.user_id;
     const method = req.method;
     const collection = path === "/api/templates";

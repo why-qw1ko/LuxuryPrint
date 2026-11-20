@@ -127,13 +127,3 @@
   align-items: center;
   gap: 8px;
 }
-
-.management-form details summary {
-  cursor: pointer;
-  width: fit-content;
-  margin-bottom: 8px;
-}
-
-.management-form details:not([open]) summary {
-  margin-bottom: 0;
-}

@@ -10,7 +10,7 @@ const admin = `Bearer ${adminSecret}`;
 interface Registration {
   device: { id: string };
   pairing_code: string;
-  operator_key: string;
+  expires_at: number;
 }
 
 interface Credentials {
@@ -122,8 +122,10 @@ class TestServer {
 
   async register(name: string): Promise<Registration> {
     const response = await this.post("/api/devices", { name }, { Authorization: admin });
-    expect(response.ok).toBe(true);
-    return response.json();
+    expect(response.status).toBe(201);
+    const registration: Registration = await response.json();
+    expect(Object.keys(registration).sort()).toEqual(["device", "expires_at", "pairing_code"]);
+    return registration;
   }
 
   async pair(registration: Registration): Promise<Credentials> {
@@ -131,8 +133,21 @@ class TestServer {
     expect(response.ok).toBe(true);
     const credentials: Credentials = await response.json();
     expect(credentials.device_id).toBe(registration.device.id);
-    expect(credentials.device_token).not.toBe(registration.operator_key);
+    expect(credentials.device_token).toEqual(expect.any(String));
     return credentials;
+  }
+
+  async accountSession(username: string, device_ids: string[]): Promise<{ Cookie: string }> {
+    const password = "fixture-account-password";
+    const created = await this.post("/api/users", { username, password, device_ids }, { Authorization: admin });
+    expect(created.status).toBe(201);
+    const login = await this.post("/api/session", { username, password });
+    expect(login.status).toBe(200);
+    expect(await login.json()).toMatchObject({ role: "user" });
+    const cookie = login.headers.get("set-cookie")!;
+    expect(cookie).toMatch(/;\s*HttpOnly/i);
+    expect(cookie).toMatch(/;\s*SameSite=Strict/i);
+    return { Cookie: cookie.split(";")[0] };
   }
 
   connect(credentials: Credentials, printer: string, resume?: Ack) {
@@ -179,8 +194,14 @@ test("concurrent retries share an id, scoped to the submitting principal and dev
     expect(rejected.status).toBe(409);
     const anotherDevice = await server.queue({ ...body, device_id: second.device.id }, headers);
     expect(anotherDevice.id).not.toBe(a.id);
-    const operator = await server.queue(body, { Authorization: `Bearer ${first.operator_key}`, ...headers });
-    expect(operator.id).not.toBe(a.id);
+    const account = await server.accountSession("idempotency-user", [first.device.id]);
+    const accountPrint = await server.post("/api/print", body, { ...account, ...headers });
+    expect(accountPrint.ok).toBe(true);
+    const ownJob = await accountPrint.json();
+    expect(ownJob.id).not.toBe(a.id);
+    expect(ownJob.replayed).toBe(false);
+    const accountRetry = await server.post("/api/print", body, { ...account, ...headers });
+    expect(await accountRetry.json()).toMatchObject({ id: ownJob.id, replayed: true });
 
     await server.stop();
     await server.start();
@@ -238,25 +259,6 @@ test("a timed-out job is not resent and only the owning device may reconcile it"
   }, { ackTimeoutMs: 300 });
 });
 
-test("device key rotation revokes the old key and its browser sessions", async () => {
-  await withServer(async (server) => {
-    const registration = await server.register("Key rotation test device");
-    const login = await server.post("/api/session", { secret: registration.operator_key });
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    const route = `/api/devices/${registration.device.id}/operator-key`;
-    const denied = await server.post(route, {}, { Cookie: cookie });
-    expect(denied.status).toBe(403);
-    const rotated = await server.post(route, {}, { Authorization: admin });
-    expect(rotated.status).toBe(200);
-    const { operator_key } = await rotated.json();
-    expect((await server.request("/api/devices", { headers: { Cookie: cookie } })).status).toBe(401);
-    expect((await server.request("/api/devices", { headers: { Authorization: `Bearer ${registration.operator_key}` } })).status).toBe(401);
-    const devices = await server.request("/api/devices", { headers: { Authorization: `Bearer ${operator_key}` } });
-    expect(devices.status).toBe(200);
-    expect(await devices.json()).toMatchObject({ devices: [{ id: registration.device.id }] });
-  });
-});
-
 test("local health works and forwarded HTTPS is only accepted when the loopback proxy is trusted", async () => {
   const headers = { Host: "print.example.test", "X-Forwarded-Proto": "https" };
   await withServer(async (server) => {
@@ -274,7 +276,7 @@ test("local health works and forwarded HTTPS is only accepted when the loopback 
   }, { trustLoopbackProxy: true });
 });
 
-test("one-time pairing and browser access are scoped to one device", async () => {
+test("pairing credentials are agent-only and account access is scoped to granted devices", async () => {
   await withServer(async (server) => {
     expect((await server.request("/api/devices")).status).toBe(401);
 
@@ -286,16 +288,18 @@ test("one-time pairing and browser access are scoped to one device", async () =>
     const reused = await server.post("/api/device/pair", { code: first.pairing_code });
     expect(reused.status).toBe(401);
 
-    const wrongToken = await server.connect({ ...firstCredentials, device_token: first.operator_key }, "Wrong credential");
+    const wrongToken = await server.connect({ ...firstCredentials, device_token: secondCredentials.device_token }, "Wrong device credential");
     expect((await wrongToken.closed()).code).toBe(4001);
+    for (const secret of [firstCredentials.device_token, first.pairing_code]) {
+      expect((await server.post("/api/session", { secret })).status).toBe(401);
+      const apiRequest = await server.request("/api/devices", { headers: { Authorization: `Bearer ${secret}` } });
+      expect(apiRequest.status).toBe(401);
+    }
+    const adminLogin = await server.post("/api/session", { secret: adminSecret });
+    expect(adminLogin.status).toBe(200);
+    expect(await adminLogin.json()).toEqual({ role: "admin" });
 
-    const login = await server.post("/api/session", { secret: first.operator_key });
-    expect(login.status).toBe(200);
-    expect(await login.json()).toMatchObject({ role: "operator", device_id: first.device.id });
-    const cookie = login.headers.get("set-cookie")!;
-    expect(cookie).toMatch(/;\s*HttpOnly/i);
-    expect(cookie).toMatch(/;\s*SameSite=Strict/i);
-    const headers = { Cookie: cookie.split(";")[0] };
+    const headers = await server.accountSession("kitchen-user", [first.device.id]);
     const visible = await server.request("/api/devices", { headers });
     expect(await visible.json()).toMatchObject({ devices: [{ id: first.device.id }] });
 
@@ -320,8 +324,9 @@ test("one-time pairing and browser access are scoped to one device", async () =>
 
     const removed = await server.request(`/api/devices/${first.device.id}`, { method: "DELETE", headers: { Authorization: admin } });
     expect(removed.ok).toBe(true);
-    expect((await server.request("/api/jobs", { headers })).status).toBe(401);
-    expect((await server.post("/api/session", { secret: first.operator_key })).status).toBe(401);
+    expect((await server.request("/api/session", { headers })).status).toBe(200);
+    expect(await (await server.request("/api/devices", { headers })).json()).toEqual({ devices: [] });
+    expect(await (await server.request("/api/jobs", { headers })).json()).toMatchObject([{ id: job.id, status: "cancelled" }]);
     const revokedToken = await server.connect(firstCredentials, "Revoked credential");
     expect((await revokedToken.closed()).code).toBe(4001);
   });
@@ -333,8 +338,11 @@ test("issuing a fresh pairing code replaces only the agent credential", async ()
     const original = await server.pair(registration);
     const originalAgent = await server.connect(original, "Fake before re-pair");
     await originalAgent.next("welcome");
+    const account = await server.accountSession("paired-device-user", [registration.device.id]);
 
-    const rotated = await server.post(`/api/devices/${registration.device.id}/pairing`, {}, { Authorization: admin });
+    const route = `/api/devices/${registration.device.id}/pairing`;
+    expect((await server.post(route, {}, account)).status).toBe(403);
+    const rotated = await server.post(route, {}, { Authorization: admin });
     expect(rotated.ok).toBe(true);
     expect((await originalAgent.closed()).code).toBe(4003);
     const staleAgent = await server.connect(original, "Fake stale token");
@@ -344,8 +352,9 @@ test("issuing a fresh pairing code replaces only the agent credential", async ()
     expect(replacement.device_token).not.toBe(original.device_token);
     const replacementAgent = await server.connect(replacement, "Fake after re-pair");
     await replacementAgent.next("welcome");
-    const login = await server.post("/api/session", { secret: registration.operator_key });
-    expect(await login.json()).toMatchObject({ role: "operator", device_id: registration.device.id });
+    const devices = await server.request("/api/devices", { headers: account });
+    expect(devices.status).toBe(200);
+    expect(await devices.json()).toMatchObject({ devices: [{ id: registration.device.id, paired: true, online: true }] });
   });
 });
 

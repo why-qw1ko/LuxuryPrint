@@ -7,7 +7,6 @@ export type JobPriority = "normal" | "urgent";
 export type JobKind = "text" | "bitmap" | "raw";
 export type JobScope =
   | { role: "admin" }
-  | { role: "operator"; device_id: string }
   | { role: "user"; user_id: string };
 
 export interface Device {
@@ -52,7 +51,6 @@ export function openStorage(path: string) {
       version TEXT NOT NULL DEFAULT '',
       last_seen INTEGER,
       device_hash TEXT UNIQUE,
-      operator_hash TEXT UNIQUE,
       pairing_hash TEXT UNIQUE,
       pairing_expires INTEGER,
       revoked_at INTEGER
@@ -98,19 +96,15 @@ export function openStorage(path: string) {
     SELECT id, name, printer, version, created_at, last_seen, device_hash
     FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id
   `);
-  const findOperator = db.query<{ id: string }, [string]>(
-    "SELECT id FROM devices WHERE operator_hash = ? AND revoked_at IS NULL",
-  );
   const insertDevice = db.query(`
-    INSERT INTO devices (id, name, created_at, operator_hash, pairing_hash, pairing_expires)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO devices (id, name, created_at, pairing_hash, pairing_expires)
+    VALUES (?, ?, ?, ?, ?)
   `);
   const updatePairing = db.query(`
     UPDATE devices SET pairing_hash = ?, pairing_expires = ?, device_hash = NULL,
       printer = '', version = '', last_seen = NULL
     WHERE id = ? AND revoked_at IS NULL
   `);
-  const updateOperatorKey = db.query("UPDATE devices SET operator_hash = ? WHERE id = ? AND revoked_at IS NULL");
   const pairDevice = db.query<{ id: string }, [string, string, number]>(`
     UPDATE devices SET device_hash = ?, pairing_hash = NULL, pairing_expires = NULL
     WHERE pairing_hash = ? AND pairing_expires > ? AND revoked_at IS NULL RETURNING id
@@ -119,8 +113,7 @@ export function openStorage(path: string) {
     UPDATE devices SET printer = ?, version = ?, last_seen = ? WHERE id = ? AND revoked_at IS NULL
   `);
   const revokeDevice = db.query(`
-    UPDATE devices SET revoked_at = ?, device_hash = NULL, operator_hash = NULL,
-      pairing_hash = NULL, pairing_expires = NULL
+    UPDATE devices SET revoked_at = ?, device_hash = NULL, pairing_hash = NULL, pairing_expires = NULL
     WHERE id = ? AND revoked_at IS NULL
   `);
   const cancelDeviceQueue = db.query(`
@@ -189,14 +182,9 @@ export function openStorage(path: string) {
     FROM jobs JOIN devices ON devices.id = jobs.device_id LEFT JOIN users ON users.id = jobs.owner_id
     ${newest}
   `);
-  const listByDevice = db.query(`${jobHistory} WHERE device_id = ? AND owner_id IS NULL ${newest}`);
   const listByUser = db.query(`${jobHistory} WHERE owner_id = ? ${newest}`);
   const jobCounts = db.query<{ total: number; pending: number }, []>(`
     SELECT count(*) AS total, count(CASE WHEN status IN ('queued', 'sent') THEN 1 END) AS pending FROM jobs
-  `);
-  const deviceJobCounts = db.query<{ total: number; pending: number }, [string]>(`
-    SELECT count(*) AS total, count(CASE WHEN status IN ('queued', 'sent') THEN 1 END) AS pending
-    FROM jobs WHERE device_id = ? AND owner_id IS NULL
   `);
   const userJobCounts = db.query<{ total: number; pending: number }, [string]>(`
     SELECT count(*) AS total, count(CASE WHEN status IN ('queued', 'sent') THEN 1 END) AS pending
@@ -231,7 +219,7 @@ export function openStorage(path: string) {
     }
     if (countQueue.get(deviceId)!.total >= MAX_QUEUE) return { error: "queue_full" } as const;
     const id = crypto.randomUUID();
-    const owner = scope.role === "user" ? scope.user_id : scope.role === "admin" ? ADMIN_OWNER : null;
+    const owner = scope.role === "admin" ? ADMIN_OWNER : scope.user_id;
     insertJob.run(id, deviceId, job.kind, job.content, job.raw_data, Date.now(), owner, priority, request?.key ?? null, request?.hash ?? null);
     return { id, replayed: false } as const;
   });
@@ -243,13 +231,11 @@ export function openStorage(path: string) {
     prune,
     getDevice: (id: string) => findDevice.get(id),
     getDevices: () => findDevices.all(),
-    getOperatorDevice: (tokenHash: string) => findOperator.get(tokenHash)?.id,
-    createDevice(id: string, name: string, now: number, operatorHash: string, codeHash: string, expiresAt: number) {
-      insertDevice.run(id, name, now, operatorHash, codeHash, expiresAt);
+    createDevice(id: string, name: string, now: number, codeHash: string, expiresAt: number) {
+      insertDevice.run(id, name, now, codeHash, expiresAt);
       return findDevice.get(id)!;
     },
     renewPairing: (id: string, codeHash: string, expiresAt: number) => updatePairing.run(codeHash, expiresAt, id).changes > 0,
-    rotateOperatorKey: (id: string, keyHash: string) => updateOperatorKey.run(keyHash, id).changes > 0,
     pair: (codeHash: string, deviceHash: string, now: number) => pairDevice.get(deviceHash, codeHash, now)?.id,
     seen: (id: string, printer: string, version: string, lastSeen: number) => updateSeen.run(printer, version, lastSeen, id),
     revoke,
@@ -264,12 +250,10 @@ export function openStorage(path: string) {
     cancel: (id: string) => cancelJob.run(Date.now(), id).changes > 0,
     getHistory(scope: JobScope) {
       if (scope.role === "user") return listByUser.all(scope.user_id);
-      if (scope.role === "operator") return listByDevice.all(scope.device_id);
       return listAll.all(ADMIN_OWNER);
     },
     getCounts(scope: JobScope) {
       if (scope.role === "user") return userJobCounts.get(scope.user_id);
-      if (scope.role === "operator") return deviceJobCounts.get(scope.device_id);
       return jobCounts.get();
     },
   };

@@ -21,7 +21,7 @@ Write-Host $env:PRINT_API_SECRET
 bun run start
 ```
 
-工作台在 `http://127.0.0.1:9100/login`，选择「密钥登录」。同一台电脑上的 Agent 配对时使用 `http://127.0.0.1:9100`。
+工作台在 `http://127.0.0.1:9100/login`，选择「密钥登录」并输入管理员密钥。同一台电脑上的 Agent 配对时使用 `http://127.0.0.1:9100`。
 
 `bun run dev` 会构建前端并以监听模式运行后端，服务仍然只开 `9100`。改完 Vue 文件后执行 `bun run build` 并刷新页面。`web` 目录里的 `bun run dev` 是可选的 Vite 热更新服务，默认占用 `5173`，会代理请求到 Bun。
 
@@ -63,7 +63,7 @@ Pop-Location
 3. 在工作台选择在线设备并提交「打印测试页」。试打页用 ASCII 字符检查基本的打印和走纸。
 4. 管理员在「用户管理」开通账号并分配设备。普通用户可操作获授权的设备及自己的任务和模板。
 
-客户端配置和最近一次打印回执保存在 `%LOCALAPPDATA%\Print Agent`，设备凭证由 Windows DPAPI 保护。需要更换打印机或服务地址时，在工作台重新配对，退出托盘程序后运行 `PrintAgent.exe -setup`。设备撤销后，Agent 凭证和设备访问密钥失效，排队任务会取消。
+Agent 使用一次性配对码换取连接凭证，后续自动连接。客户端配置和最近一次打印回执保存在 `%LOCALAPPDATA%\Print Agent`，Agent 凭证由 Windows DPAPI 保护。需要更换打印机或服务地址时，在工作台重新配对，退出托盘程序后运行 `PrintAgent.exe -setup`。设备撤销后，Agent 凭证失效，排队任务会取消。
 
 ## 功能与优先级
 
@@ -99,7 +99,7 @@ Pop-Location
 
 ## API
 
-脚本使用 `Authorization: Bearer <token>`。可以用 `POST /api/devices/:id/operator-key` 轮换某台设备的密钥。轮换后旧密钥和用它登录的网页会话失效。
+管理员脚本使用 `Authorization: Bearer <PRINT_API_SECRET>`。员工使用管理员分配的账号登录工作台。
 
 | 接口 | 用途 |
 | --- | --- |

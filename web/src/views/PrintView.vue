@@ -9,7 +9,6 @@ import type { ReceiptBitmap } from '../bitmap';
 import NativeReceiptSettings from '../components/NativeReceiptSettings.vue';
 import ReceiptEditor from '../components/ReceiptEditor.vue';
 import { defaultReceiptOptions, receiptVariableNames, type NativeReceiptPreview } from '../native-receipt';
-import { useSession } from '../session';
 
 type PrintAction = 'print' | 'test';
 const variableLabels = new Map([
@@ -21,8 +20,6 @@ const variableExamples = new Map([
 
 const route = useRoute();
 const router = useRouter();
-const { session } = useSession();
-const canUseTemplates = computed(() => session.value?.role !== 'operator');
 const draft = ref(emptyReceipt());
 const printMode = ref<'bitmap' | 'receipt'>('bitmap');
 const settings = ref(defaultReceiptOptions());
@@ -97,7 +94,7 @@ async function loadTemplates() {
 watch(templateId, async (id, _, onCleanup) => {
   templateError.value = '';
   templatePending.value = false;
-  if (!id || !canUseTemplates.value) return;
+  if (!id) return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());
   templatePending.value = true;
@@ -209,7 +206,7 @@ async function submitPrint(action: PrintAction = 'print') {
 
 onMounted(() => {
   void loadDevices();
-  if (canUseTemplates.value) void loadTemplates();
+  void loadTemplates();
   deviceRefresh = setInterval(() => { if (!document.hidden) void loadDevices(); }, 5000);
 });
 onUnmounted(() => {
@@ -227,7 +224,7 @@ onUnmounted(() => {
     <form @submit.prevent="submitPrint()">
       <receipt-editor v-model="draft" :native="printMode === 'receipt'" @result="preview = $event" @image-loading="pickingImage = $event">
         <template #before>
-          <div class="composer-targets" :class="{ 'with-templates': canUseTemplates }">
+          <div class="composer-targets">
             <div class="composer-field">
               <label for="target-device">目标设备</label>
               <a-select id="target-device" aria-label="目标设备" :model-value="deviceId || undefined" :loading="devicePending" placeholder="请选择设备" @change="selectDevice">
@@ -235,7 +232,7 @@ onUnmounted(() => {
                 <template #empty>暂无已配对设备</template>
               </a-select>
             </div>
-            <div v-if="canUseTemplates" class="composer-field">
+            <div class="composer-field">
               <label for="print-template">应用模板</label>
               <a-select id="print-template" aria-label="应用模板" :model-value="templateId || undefined" :loading="templatePending" :disabled="pickingImage" placeholder="可选" allow-clear @change="selectTemplate" @clear="selectTemplate('')">
                 <a-option v-for="item in templates" :key="item.id" :value="item.id">{{ item.name }}</a-option>
@@ -257,7 +254,7 @@ onUnmounted(() => {
           </div>
         </template>
         <template #after>
-          <div v-if="printMode === 'receipt' && variableNames.length" class="composer-targets with-templates">
+          <div v-if="printMode === 'receipt' && variableNames.length" class="composer-targets">
             <div v-for="name in variableNames" :key="name" class="composer-field">
               <label :for="`variable-${name}`">{{ variableLabels.get(name) ?? name }}</label>
               <a-input :model-value="variables.get(name) ?? ''" :input-attrs="{ id: `variable-${name}`, inputmode: name === 'amount' ? 'decimal' : 'text', required: true }" :placeholder="variableExamples.get(name)" :max-length="512" @update:model-value="variables.set(name, $event)" />
@@ -266,7 +263,7 @@ onUnmounted(() => {
           </div>
           <details class="composer-advanced">
             <summary>任务选项</summary>
-            <div class="composer-targets with-templates">
+            <div class="composer-targets">
               <div class="composer-field">
                 <label for="print-priority">任务优先级</label>
                 <a-select id="print-priority" v-model="priority" aria-label="任务优先级">
@@ -311,7 +308,7 @@ onUnmounted(() => {
 
 <style scoped>
 .composer-targets, .composer-field { display: grid; min-width: 0; gap: 8px; }
-.composer-targets.with-templates { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.composer-targets { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .composer-field label { color: var(--color-text-1); font-weight: 500; }
 .composer-hint, .composer-note { margin: 0; font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
 .composer-hint { margin-top: -8px; }
@@ -325,7 +322,7 @@ onUnmounted(() => {
 .native-preview-lines.is-large { font-size: 24px; line-height: 32px; }
 .native-preview-lines.is-underlined { text-decoration: underline; }
 @media (max-width: 620px) {
-  .composer-targets.with-templates { grid-template-columns: minmax(0, 1fr); }
+  .composer-targets { grid-template-columns: minmax(0, 1fr); }
   .composer-actions .arco-btn { width: 100%; }
 }
 </style>

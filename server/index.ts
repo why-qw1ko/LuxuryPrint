@@ -52,7 +52,7 @@ function audit(event: string, fields: Record<string, string | number> = {}) {
 }
 
 function actorId(principal: Principal): string {
-  return principal.role === "admin" ? "admin" : principal.role === "operator" ? principal.device_id : principal.user_id;
+  return principal.role === "admin" ? "admin" : principal.user_id;
 }
 
 function digest(secret: string): string {
@@ -144,21 +144,16 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0
     }
   });
 
-  function identity(secret: string): Principal | null {
-    if (matchesDigest(secret, adminHash)) return { role: "admin" };
-    if (!/^prtop_[A-Za-z0-9_-]{43}$/.test(secret)) return null;
-    const id = store.getOperatorDevice(digest(secret));
-    return id ? { role: "operator", device_id: id } : null;
+  function adminIdentity(secret: string): Principal | null {
+    return matchesDigest(secret, adminHash) ? { role: "admin" } : null;
   }
 
   function getPrincipal(req: Request): Principal | null {
     const header = req.headers.get("authorization");
-    if (header !== null) return header.startsWith("Bearer ") ? identity(header.slice(7)) : null;
+    if (header !== null) return header.startsWith("Bearer ") ? adminIdentity(header.slice(7)) : null;
     const token = sessionToken(req);
     const session = token && token.length === 43 ? sessions.get(digest(token)) : undefined;
-    if (!session || session.expiresAt <= Date.now()) return null;
-    const principal = session.principal;
-    return principal.role === "operator" && !store.getDevice(principal.device_id) ? null : principal;
+    return session && session.expiresAt > Date.now() ? session.principal : null;
   }
 
   function publicDevice(device: Device) {
@@ -171,20 +166,12 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0
 
   function visibleDevices(principal: Principal): Device[] {
     if (principal.role === "admin") return store.getDevices();
-    if (principal.role === "user") return store.getGrantedDevices(principal.user_id);
-    const device = store.getDevice(principal.device_id);
-    return device ? [device] : [];
+    return store.getGrantedDevices(principal.user_id);
   }
 
   function issuePairing() {
     const pairingCode = randomBytes(12).toString("hex").toUpperCase();
     return { pairing_code: pairingCode, expires_at: Date.now() + PAIRING_TTL };
-  }
-
-  function invalidateDeviceSessions(id: string) {
-    for (const [token, session] of sessions) {
-      if (session.principal.role === "operator" && session.principal.device_id === id) sessions.delete(token);
-    }
   }
 
   function touchSocket(ws: DeviceSocket) {
@@ -391,10 +378,10 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0
       let principal: Principal | null;
       if ("secret" in body) {
         if (typeof body.secret !== "string" || body.secret.length > 1024 || "username" in body || "password" in body) {
-          return fail("请输入访问密钥", 400);
+          return fail("请输入管理员密钥", 400);
         }
-        principal = identity(body.secret);
-        if (!principal) return fail("访问密钥无效", 401);
+        principal = adminIdentity(body.secret);
+        if (!principal) return fail("管理员密钥无效", 401);
       } else {
         const username = normalizedUsername(body.username);
         const password = body.password;
@@ -457,25 +444,17 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0
       if (!name) return fail("请输入 1 到 80 个字符的设备名称", 400);
       if (store.getDevices().length >= MAX_DEVICES) return fail("设备数量已达上限", 409);
       const pairing = issuePairing();
-      const operatorKey = newToken("prtop_");
-      const device = store.createDevice(crypto.randomUUID(), name, Date.now(), digest(operatorKey), digest(pairing.pairing_code), pairing.expires_at);
+      const device = store.createDevice(crypto.randomUUID(), name, Date.now(), digest(pairing.pairing_code), pairing.expires_at);
       audit("device.created", { deviceId: device.id, actorId: actorId(principal) });
-      return json({ device: publicDevice(device), ...pairing, operator_key: operatorKey }, 201);
+      return json({ device: publicDevice(device), ...pairing }, 201);
     }
 
-    const devicePath = /^\/api\/devices\/([^/]+)(\/pairing|\/operator-key)?$/.exec(path);
+    const devicePath = /^\/api\/devices\/([^/]+)(\/pairing)?$/.exec(path);
     if (devicePath && ((devicePath[2] && method === "POST") || (!devicePath[2] && method === "DELETE"))) {
       if (!isAdmin) return fail("需要管理员权限", 403);
       const id = devicePath[1];
       if (!UUID.test(id)) return fail("设备不存在", 404);
-      if (devicePath[2] === "/operator-key") {
-        const operatorKey = newToken("prtop_");
-        if (!store.rotateOperatorKey(id, digest(operatorKey))) return fail("设备不存在", 404);
-        invalidateDeviceSessions(id);
-        audit("device.operator_key_rotated", { deviceId: id, actorId: actorId(principal) });
-        return json({ operator_key: operatorKey });
-      }
-      if (devicePath[2] === "/pairing") {
+      if (devicePath[2]) {
         const pairing = issuePairing();
         if (!store.renewPairing(id, digest(pairing.pairing_code), pairing.expires_at)) return fail("设备不存在", 404);
         disconnectDevice(id, 4003, "device pairing reset");
@@ -484,7 +463,6 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0
       }
       if (!store.revoke(id, Date.now())) return fail("设备不存在", 404);
       disconnectDevice(id, 4003, "device revoked");
-      invalidateDeviceSessions(id);
       audit("device.revoked", { deviceId: id, actorId: actorId(principal) });
       return json({ ok: true });
     }
@@ -539,9 +517,6 @@ export function createPrintServer({ adminSecret, dbPath, port, hostname = "127.0
       const id = jobPath[1];
       const job = UUID.test(id) ? store.getJob(id) : null;
       if (!job) return fail("任务不存在", 404);
-      if (principal.role === "operator" && (job.device_id !== principal.device_id || job.owner_id !== null)) {
-        return fail("任务不存在", 404);
-      }
       if (principal.role === "user" && job.owner_id !== principal.user_id) return fail("任务不存在", 404);
       if (!store.cancel(id)) return fail("只有排队中的任务可以取消", 409);
       audit("job.cancelled", { jobId: id, deviceId: job.device_id, actorId: actorId(principal), actorRole: principal.role });

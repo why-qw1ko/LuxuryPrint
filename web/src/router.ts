@@ -10,9 +10,9 @@ const router = createRouter({
     { path: '/', redirect: '/print' },
     { path: '/login', name: 'login', component: () => import('./views/LoginView.vue'), meta: { title: '登录' } },
     { path: '/print', name: 'print', component: () => import('./views/PrintView.vue'), meta: { title: '创建打印任务', auth: true } },
-    { path: '/templates', name: 'templates', component: () => import('./views/TemplatesView.vue'), meta: { title: '打印模板', auth: true, templates: true } },
-    { path: '/templates/new', name: 'template-new', component: () => import('./views/TemplateEditorView.vue'), meta: { title: '新建模板', auth: true, templates: true } },
-    { path: '/templates/:id/edit', name: 'template-edit', component: () => import('./views/TemplateEditorView.vue'), meta: { title: '编辑模板', auth: true, templates: true } },
+    { path: '/templates', name: 'templates', component: () => import('./views/TemplatesView.vue'), meta: { title: '打印模板', auth: true } },
+    { path: '/templates/new', name: 'template-new', component: () => import('./views/TemplateEditorView.vue'), meta: { title: '新建模板', auth: true } },
+    { path: '/templates/:id/edit', name: 'template-edit', component: () => import('./views/TemplateEditorView.vue'), meta: { title: '编辑模板', auth: true } },
     { path: '/devices', name: 'devices', component: () => import('./views/DevicesView.vue'), meta: { title: '设备状态', auth: true } },
     { path: '/jobs', name: 'jobs', component: () => import('./views/JobsView.vue'), meta: { title: '任务历史', auth: true } },
     { path: '/users', name: 'users', component: () => import('./views/UsersView.vue'), meta: { title: '用户管理', auth: true, admin: true } },
@@ -25,7 +25,6 @@ router.beforeEach(async (to) => {
   if (to.meta.auth && !session.value) return { name: 'login', query: { redirect: to.fullPath } }
   if (to.name === 'login' && session.value) return { name: 'print' }
   if (to.meta.admin && session.value?.role !== 'admin') return { name: 'print' }
-  if (to.meta.templates && session.value?.role === 'operator') return { name: 'print' }
 })
 
 router.afterEach((to) => {
