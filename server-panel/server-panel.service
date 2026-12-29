@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only Server Project Panel
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/server-panel
+ExecStart=/usr/bin/python3 /opt/server-panel/app.py --host 0.0.0.0 --port 7777
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
